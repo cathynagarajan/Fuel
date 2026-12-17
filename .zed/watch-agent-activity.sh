@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  UNIFIED ANTIGRAVITY AGENT & SUBAGENT LIVE MONITOR (Zed IDE — Alt+4)
-#  Single unified stream that watches in real time:
+#  UNIFIED AGENT, SUBAGENT, OPENCODE & BACKGROUND JOB LIVE MONITOR (Zed Alt+4)
+#  PRJ-1416: Merged watch-agent + watch-bg — noise-free live activity stream:
 #    1. Main Agent conversation transcript.jsonl   -> labeled [AGENT    <id>]
 #    2. Delegated Subagents (via invoke_subagent)  -> labeled [SUBAGENT <id>]
-#    3. Inter-agent messages (send_message / handoffs)
-#    4. Active background task logs (task-*.log)   -> labeled [AGENT/SUBAGENT <id>] [BG-LOG]
+#    3. OpenCode local agent sessions (SQLite)     -> labeled [OPENCODE <id>]
+#    4. Background tasks (task-*.log) & child jobs -> labeled [BG <id>/<task>]
+#  Zero heartbeat/idle noise: emits lines ONLY on real agent or BG job activity.
 #
 #  Usage:
-#    watch-agent                        # Watch all active Agent & Subagent activity
+#    watch-agent                        # Unified stream: Agent + Subagent + OpenCode + BG jobs
+#    watch-agent --bg-only              # Stream ONLY background jobs (same as watch-bg)
+#    watch-bg                           # Same as watch-agent --bg-only
 #    watch-agent --subagents-only       # Watch ONLY delegated Subagents & handoffs
 #    watch-subagents                    # Same as watch-agent --subagents-only
 #    watch-agent <conv-id>              # Watch a specific conversation/subagent ID
-#    watch-agent --status               # Non-blocking 1-shot status & subagent check
+#    watch-agent --status               # Non-blocking 1-shot status (agents + BG jobs)
 # ==============================================================================
 set -u
 
@@ -23,15 +26,23 @@ SECOND_ARG="${2:-}"
 
 MODE_NAME="zedCheck"
 SUBAGENTS_ONLY="0"
+BG_ONLY="0"
 
 if [ "$INVOKED_AS" = "watch-subagents" ] || [ "$INVOKED_AS" = "watch-subagent" ] || [ "$INVOKED_AS" = "watch-subagents.sh" ]; then
     SUBAGENTS_ONLY="1"
     MODE_NAME="zedSubagents"
+elif [ "$INVOKED_AS" = "watch-bg" ] || [ "$INVOKED_AS" = "watch-bg.sh" ]; then
+    BG_ONLY="1"
+    MODE_NAME="zedBg"
 fi
 
 if [ "$FIRST_ARG" = "--subagents-only" ] || [ "$FIRST_ARG" = "--subagents" ] || [ "$FIRST_ARG" = "subagents" ] || [ "$FIRST_ARG" = "-s" ]; then
     SUBAGENTS_ONLY="1"
     MODE_NAME="zedSubagents"
+    TARGET_ARG="${SECOND_ARG:-all}"
+elif [ "$FIRST_ARG" = "--bg-only" ] || [ "$FIRST_ARG" = "--bg" ] || [ "$FIRST_ARG" = "bg" ]; then
+    BG_ONLY="1"
+    MODE_NAME="zedBg"
     TARGET_ARG="${SECOND_ARG:-all}"
 else
     TARGET_ARG="$FIRST_ARG"
@@ -42,10 +53,13 @@ PID_FILE="/tmp/${MODE_NAME}_${USER_SAFE}.pid"
 TTY_FILE="/tmp/${MODE_NAME}_${USER_SAFE}.tty"
 
 # Non-status interactive runs replace only the same user+mode monitor instance
-if [ "$TARGET_ARG" != "--status" ] && [ "$TARGET_ARG" != "--once" ] && [ "$SECOND_ARG" != "--status" ] && [ "$SECOND_ARG" != "--once" ]; then
+if [ "$TARGET_ARG" != "--status" ] && [ "$TARGET_ARG" != "--once" ] && [ "$TARGET_ARG" != "--all" ] && [ "$SECOND_ARG" != "--status" ] && [ "$SECOND_ARG" != "--once" ] && [ "$SECOND_ARG" != "--all" ]; then
     if [ -f "$PID_FILE" ]; then
         OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
-        if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ]; then
+        if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+            if [ ! -t 0 ]; then
+                exit 0
+            fi
             kill "$OLD_PID" 2>/dev/null || true
         fi
     fi
@@ -55,9 +69,13 @@ if [ "$TARGET_ARG" != "--status" ] && [ "$TARGET_ARG" != "--once" ] && [ "$SECON
 fi
 
 PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
-exec -a "$MODE_NAME" "$PYTHON_BIN" - "$BRAIN_DIR" "$TARGET_ARG" "$MODE_NAME" "$SUBAGENTS_ONLY" "$PID_FILE" "$SECOND_ARG" <<'PY'
-import sys, os, glob, json, time, re, shutil, textwrap, subprocess
+exec -a "$MODE_NAME" "$PYTHON_BIN" - "$BRAIN_DIR" "$TARGET_ARG" "$MODE_NAME" "$SUBAGENTS_ONLY" "$PID_FILE" "$SECOND_ARG" "$BG_ONLY" <<'PY'
+import sys, os, glob, json, time, re, shutil, textwrap, subprocess, select, signal, urllib.request, unicodedata
 from datetime import datetime
+try:
+    import termios, tty
+except Exception:
+    termios = tty = None
 
 brain_dir = sys.argv[1]
 target_arg = sys.argv[2] if len(sys.argv) > 2 else "all"
@@ -65,13 +83,17 @@ mode_name = sys.argv[3] if len(sys.argv) > 3 else "zedCheck"
 subagents_only = (sys.argv[4] == "1") if len(sys.argv) > 4 else False
 pid_file = sys.argv[5] if len(sys.argv) > 5 else f"/tmp/{mode_name}.pid"
 extra_arg = sys.argv[6] if len(sys.argv) > 6 else ""
+bg_only = (sys.argv[7] == "1") if len(sys.argv) > 7 else False
 
-status_only = target_arg in ("--status", "--once") or extra_arg in ("--status", "--once")
+status_only = target_arg in ("--status", "--once", "--all") or extra_arg in ("--status", "--once", "--all")
 if target_arg in ("--subagents-only", "--subagents", "subagents", "-s"):
     subagents_only = True
     target_arg = "all"
+elif target_arg in ("--bg-only", "--bg", "bg"):
+    bg_only = True
+    target_arg = "all"
 
-target_conv = target_arg if (target_arg not in ("all", "--status", "--once") and not target_arg.startswith("-")) else None
+target_conv = target_arg if (target_arg not in ("all", "--status", "--once", "--all") and not target_arg.startswith("-")) else None
 
 if not status_only:
     my_pid = os.getpid()
@@ -92,15 +114,24 @@ if not status_only:
     except Exception:
         pass
 
-C_RESET  = "\033[0m"
-C_BOLD   = "\033[1m"
-C_DIM    = "\033[2m"
-C_CYAN   = "\033[36m"
-C_GREEN  = "\033[32m"
-C_YELLOW = "\033[33m"
-C_BLUE   = "\033[34m"
-C_MAG    = "\033[35m"
-C_RED    = "\033[31m"
+C_RESET   = "\033[0m"
+C_BOLD    = "\033[1m"
+C_DIM     = "\033[2m"
+C_CYAN    = "\033[36m"
+C_BCYAN   = "\033[96m"
+C_GREEN   = "\033[32m"
+C_BGREEN  = "\033[92m"
+C_YELLOW  = "\033[33m"
+C_BYELLOW = "\033[93m"
+C_BLUE    = "\033[34m"
+C_BBLUE   = "\033[94m"
+C_MAG     = "\033[35m"
+C_BMAG    = "\033[95m"
+C_RED     = "\033[31m"
+C_BRED    = "\033[91m"
+C_WHITE   = "\033[97m"
+C_GRAY    = "\033[37m"
+C_BORDER  = "\033[38;5;246m"
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07]*\x07")
@@ -158,8 +189,8 @@ def find_transcript_for_cid(cid):
             return cand
     return os.path.join(brain_dir, cid, ".system_generated", "logs", "transcript.jsonl")
 
-def active_qwen_sessions():
-    qdir = os.path.expanduser("~/.gemini/config/qwen_state")
+def active_local_sessions():
+    qdir = os.path.expanduser("~/.gemini/config/local_llm_state")
     active = []
     if os.path.isdir(qdir):
         for sf in sorted(glob.glob(os.path.join(qdir, "*.json")), key=os.path.getmtime, reverse=True)[:4]:
@@ -175,53 +206,87 @@ conv_meta = {}
 seen_steps = {}
 seen_parts = {}
 task_offsets = {}
+sub_scan_state = {}
+transcript_tail_state = {}
+checked_trunc_steps = set()
+MAX_SEEN_STEPS = 2000
+
+def _evict_bounded_caches():
+    while len(seen_steps) > MAX_SEEN_STEPS:
+        oldest_k = next(iter(seen_steps))
+        seen_steps.pop(oldest_k, None)
+        seen_parts.pop(oldest_k, None)
+    if len(checked_trunc_steps) > MAX_SEEN_STEPS:
+        checked_trunc_steps.clear()
 
 def discover_subagents_from_transcript(t_path, parent_id):
-    """Scan a transcript for invoke_subagent calls and tool results to label child conversations."""
+    """Incrementally scan a transcript for invoke_subagent calls and tool results to label child conversations."""
+    try:
+        st = os.stat(t_path)
+    except Exception:
+        return
+    sig = (st.st_mtime_ns, st.st_size)
+    prev_sig, prev_off = sub_scan_state.get(t_path, (None, 0))
+    if prev_sig == sig:
+        return
+    seek_pos = 0
+    if prev_sig is not None and st.st_size >= prev_off and prev_off > 32768:
+        seek_pos = prev_off - 32768
     pending_roles = []
     try:
-        with open(t_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                for tc in (obj.get("tool_calls") or []):
-                    tname = tc.get("name") or tc.get("tool_name") or ""
-                    if tname == "invoke_subagent":
-                        args = tc.get("arguments") or tc.get("args") or {}
-                        if isinstance(args, str):
-                            try:
-                                args = json.loads(args)
-                            except Exception:
-                                args = {}
-                        role = args.get("Role") or args.get("TypeName") or "Subagent"
-                        pending_roles.append(role)
-                content = obj.get("content") or ""
-                if pending_roles and ("conversationId" in content or "Subagent" in content or "subagent" in content or obj.get("truncated_fields")):
-                    scan_text = content
-                    if not UUID_RE.findall(scan_text) and obj.get("truncated_fields"):
-                        full_p = t_path.replace("transcript.jsonl", "transcript_full.jsonl")
-                        if os.path.isfile(full_p):
-                            try:
-                                scan_text = open(full_p, "r", encoding="utf-8", errors="replace").read(262144)
-                            except Exception:
-                                pass
-                    for m in UUID_RE.findall(scan_text):
-                        if m != parent_id and m not in conv_meta:
-                            role_label = pending_roles.pop(0)
-                            conv_meta[m] = {
-                                "role": role_label,
-                                "is_subagent": True,
-                                "parent": parent_id,
-                            }
-                            if not pending_roles:
-                                break
-                # Also detect [Message] ... sender=<uuid> subagent replies
-                if "sender=" in content and ("subagent" in content.lower() or "conversation" in content.lower()):
-                    for sm in re.findall(r"sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", content, re.I):
-                        if sm != parent_id and sm not in conv_meta:
-                            conv_meta[sm] = {"role": "Subagent", "is_subagent": True, "parent": parent_id}
+        with open(t_path, "rb") as fb:
+            if seek_pos > 0:
+                fb.seek(seek_pos)
+                fb.readline()
+            chunk_text = fb.read().decode("utf-8", errors="replace")
+        for line in chunk_text.splitlines():
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            sidx = obj.get("step_index")
+            for tc in (obj.get("tool_calls") or []):
+                tname = tc.get("name") or tc.get("tool_name") or ""
+                if tname == "invoke_subagent":
+                    args = tc.get("arguments") or tc.get("args") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except Exception:
+                            args = {}
+                    role = args.get("Role") or args.get("TypeName") or "Subagent"
+                    pending_roles.append(role)
+            content = obj.get("content") or ""
+            if pending_roles and ("conversationId" in content or "Subagent" in content or "subagent" in content or obj.get("truncated_fields")):
+                scan_text = content
+                trunc_key = (parent_id, sidx)
+                if not UUID_RE.findall(scan_text) and obj.get("truncated_fields") and trunc_key not in checked_trunc_steps:
+                    checked_trunc_steps.add(trunc_key)
+                    full_p = t_path.replace("transcript.jsonl", "transcript_full.jsonl")
+                    if os.path.isfile(full_p):
+                        try:
+                            with open(full_p, "rb") as ff:
+                                fsz = os.fstat(ff.fileno()).st_size
+                                if fsz > 262144:
+                                    ff.seek(fsz - 262144)
+                                scan_text = ff.read(262144).decode("utf-8", errors="replace")
+                        except Exception:
+                            pass
+                for m in UUID_RE.findall(scan_text):
+                    if m != parent_id and m not in conv_meta:
+                        role_label = pending_roles.pop(0)
+                        conv_meta[m] = {
+                            "role": role_label,
+                            "is_subagent": True,
+                            "parent": parent_id,
+                        }
+                        if not pending_roles:
+                            break
+            if "sender=" in content and ("subagent" in content.lower() or "conversation" in content.lower()):
+                for sm in UUID_RE.findall(content):
+                    if sm != parent_id and sm not in conv_meta and f"sender={sm}" in content:
+                        conv_meta[sm] = {"role": "Subagent", "is_subagent": True, "parent": parent_id}
+        sub_scan_state[t_path] = (sig, st.st_size)
     except Exception:
         pass
 
@@ -229,6 +294,141 @@ t_files = all_transcripts()
 for tf in t_files[:20]:
     cid = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(tf))))
     discover_subagents_from_transcript(tf, cid)
+
+TASK_START_RE = re.compile(r'task id:\s*([0-9a-f-]+)/(task-\d+)', re.IGNORECASE)
+TASK_DONE_RE = re.compile(r'Task id\s+\\?"([0-9a-f-]+)/(task-\d+)\\?"\s+(?:finished|was canceled|failed)', re.IGNORECASE)
+CHILD_PROC_RE = re.compile(
+    r"\b(ssh|rsync|hdiutil|kubectl|python3|curl|tar|scp|git|vllm|llama-server|docker|ctr|opencode|deploy\.sh)\b",
+    re.IGNORECASE,
+)
+NOISE_LINE_RE = re.compile(
+    r"^\s*(?:$|[-=_.~*]{4,}$|\[?\d{2}:\d{2}:\d{2}\]?\s*(?:HEARTBEAT|heartbeat|PING|pong|keepalive|idle|waiting|standing by)\b|.*(?:GET|HEAD)\s+/health\b.*200\b|.*heartbeat.*ok\b)",
+    re.IGNORECASE,
+)
+
+def _is_noise_line(line: str) -> bool:
+    clean = ANSI_RE.sub("", line or "").strip()
+    if not clean:
+        return True
+    if NOISE_LINE_RE.match(clean):
+        return True
+    return False
+
+def _fmt_elapsed(sec: float) -> str:
+    s = max(0, int(sec))
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"+{h:02d}:{m:02d}:{s:02d}" if h else f"+{m:02d}:{s:02d}"
+
+def _fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    return f"{n / (1024.0 * 1024.0):.1f} MB"
+
+def _all_brain_roots():
+    home = os.path.expanduser("~")
+    roots = []
+    for p in (brain_dir, os.path.join(home, ".gemini/antigravity-cli/brain"), os.path.join(home, ".gemini/antigravity/brain")):
+        if p and os.path.isdir(p) and p not in roots:
+            roots.append(p)
+    return roots
+
+def _scan_conv_bg_tasks(conv_dir: str):
+    tp = os.path.join(conv_dir, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.isfile(tp):
+        return set(), set()
+    started, finished = set(), set()
+    try:
+        st = os.stat(tp)
+        read_bytes = min(st.st_size, 512 * 1024)
+        with open(tp, "rb") as f:
+            if st.st_size > read_bytes:
+                f.seek(st.st_size - read_bytes)
+            chunk = f.read().decode("utf-8", errors="replace")
+        for m in TASK_START_RE.finditer(chunk):
+            started.add(m.group(2))
+        for m in TASK_DONE_RE.finditer(chunk):
+            finished.add(m.group(2))
+    except OSError:
+        pass
+    return started - finished, finished
+
+def discover_bg_tasks(conv_filter=None):
+    """Discover background task-*.log files across all brain roots (merged from watch-bg)."""
+    now = time.time()
+    tasks = []
+    seen_conv = {}
+    for root in _all_brain_roots():
+        for log_path in glob.glob(os.path.join(root, "*", ".system_generated", "tasks", "task-*.log")):
+            parts = log_path.split(os.sep)
+            try:
+                t_idx = parts.index("tasks")
+                cid = parts[t_idx - 2]
+            except (ValueError, IndexError):
+                continue
+            if conv_filter and not cid.startswith(conv_filter):
+                continue
+            tid = os.path.splitext(os.path.basename(log_path))[0]
+            cdir = os.path.dirname(os.path.dirname(os.path.dirname(log_path)))
+            if cdir not in seen_conv:
+                seen_conv[cdir] = _scan_conv_bg_tasks(cdir)
+            active_set, finished_set = seen_conv[cdir]
+            try:
+                st = os.stat(log_path)
+            except OSError:
+                continue
+            age = max(0.0, now - st.st_mtime)
+            is_active = (tid in active_set and age <= 300.0) or (tid not in finished_set and age <= 15.0)
+            tasks.append({
+                "conv_id": cid,
+                "conv_short": cid[:8],
+                "task_id": tid,
+                "log_path": log_path,
+                "size": st.st_size,
+                "mtime": st.st_mtime,
+                "age": round(age, 1),
+                "active": is_active,
+            })
+    tasks.sort(key=lambda t: (0 if t["active"] else 1, -t["mtime"]))
+    return tasks
+
+def detect_live_child_processes(max_items: int = 6):
+    """Detect active non-daemon user background worker processes (change-driven, zero heartbeat)."""
+    my_pid = os.getpid()
+    ppid = os.getppid()
+    user = os.environ.get("USER") or ""
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid=,ppid=,user=,etime=,args="], text=True, stderr=subprocess.DEVNULL, timeout=2)
+    except Exception:
+        return {}
+    procs = {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) < 5:
+            continue
+        pid_s, _, puser, etime, args = parts
+        if not pid_s.isdigit():
+            continue
+        pid = int(pid_s)
+        if pid in (my_pid, ppid) or (user and puser != user):
+            continue
+        if not CHILD_PROC_RE.search(args):
+            continue
+        if any(skip in args for skip in (
+            "watch-bg", "watch-agent-activity", "zedCheck", "zedBg", "zedSubagents",
+            "sshd:", "/usr/sbin/", "antigravity-cli", "zed-remote-server", "language_server",
+            "jupyter-lab", "agy acp", "acp_local_proxy", "uvicorn", "gunicorn", "mcp_middleware", "[mux]",
+            "opencode acp", "opencode serve", "opencode-pty", "ps -eo",
+            "LogLevel=ERROR", "StrictHostKeyChecking=no", "tee -a", "ssh -f -n",
+        )):
+            continue
+        short_cmd = args if len(args) <= 110 else (args[:107] + "...")
+        procs[pid] = {"pid": pid, "etime": etime, "cmd": short_cmd}
+        if len(procs) >= max_items:
+            break
+    return procs
 
 if status_only:
     sub_items = [
@@ -238,43 +438,203 @@ if status_only:
     primary_cid = ""
     if t_files:
         primary_cid = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(t_files[0]))))
+    bg_all = discover_bg_tasks(target_conv)
+    bg_active = [
+        {"conv": t["conv_short"], "task": t["task_id"], "size": _fmt_bytes(t["size"]), "age_s": t["age"], "log": t["log_path"]}
+        for t in bg_all if t["active"]
+    ]
+    live_procs = list(detect_live_child_processes().values())
+    mode_lbl = "bg_only" if bg_only else ("subagents_only" if subagents_only else "unified")
     print(json.dumps({
         "ok": True,
-        "mode": "subagents_only" if subagents_only else "unified",
+        "mode": mode_lbl,
         "session_name": mode_name,
         "brain_dir": brain_dir,
         "transcript_count": len(t_files),
         "active_agent": primary_cid,
         "discovered_subagents": sub_items,
-        "active_qwen_sessions": active_qwen_sessions(),
+        "active_local_sessions": active_local_sessions(),
+        "active_bg_tasks": bg_active,
+        "live_bg_processes": live_procs,
     }, indent=2))
     sys.exit(0)
 
 print(f"\033[2J\033[H\033]0;{mode_name}\007", end="", flush=True)
-print(rule_line("="), flush=True)
 try:
     with open(pid_file, "w", encoding="utf-8") as pf:
         pf.write(str(os.getpid()))
 except Exception:
     pass
 
-if subagents_only:
-    print(f"{C_BOLD}{C_MAG}  ANTIGRAVITY DELEGATED SUBAGENTS LIVE MONITOR [Session: watch-subagents]{C_RESET}", flush=True)
-    print(f"  Filter: {C_BOLD}{C_MAG}[SUBAGENT]{C_RESET} steps, {C_MAG}invoke_subagent{C_RESET} spawns & {C_MAG}send_message{C_RESET} handoffs only", flush=True)
-else:
-    print(f"{C_BOLD}{C_CYAN}  ANTIGRAVITY UNIFIED AGENT & SUBAGENT LIVE MONITOR [Session: {mode_name}]{C_RESET}", flush=True)
-    print(f"  Badges: {C_BOLD}{C_CYAN}[AGENT]{C_RESET} = Main Agent | {C_BOLD}{C_MAG}[SUBAGENT]{C_RESET} = Delegated Subagent", flush=True)
-q_active = active_qwen_sessions()
-if q_active:
-    print(f"  Qwen Bridge: {C_GREEN}{', '.join(q_active)}{C_RESET}", flush=True)
-print(rule_line("="), flush=True)
+def get_term_rows():
+    for fd in (1, 0, 2):
+        try:
+            r = os.get_terminal_size(fd).lines
+            if r and r > 10:
+                return r
+        except Exception:
+            pass
+    return shutil.get_terminal_size((100, 28)).lines
+
+def _char_w(ch):
+    o = ord(ch)
+    if o < 32 or (0xFE00 <= o <= 0xFE0F) or unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F") or o >= 0x1F300:
+        return 2
+    return 1
+
+def _disp_width(s):
+    return sum(_char_w(c) for c in (s or ""))
+
+def _fit_disp(s, width):
+    out = []
+    cur = 0
+    for c in (s or ""):
+        cw = _char_w(c)
+        if cur + cw > width:
+            break
+        out.append(c)
+        cur += cw
+    return "".join(out) + (" " * max(0, width - cur))
+
+def _wrap_disp(s, width):
+    words = (s or "").split()
+    if not words:
+        return [""]
+    lines = []
+    cur = ""
+    cur_w = 0
+    for w in words:
+        ww = _disp_width(w)
+        if cur and cur_w + 1 + ww <= width:
+            cur += " " + w
+            cur_w += 1 + ww
+        elif not cur and ww <= width:
+            cur = w
+            cur_w = ww
+        else:
+            if cur:
+                lines.append(cur)
+                cur = ""
+                cur_w = 0
+            if ww <= width:
+                cur = w
+                cur_w = ww
+            else:
+                chunk = ""
+                cw_sum = 0
+                for ch in w:
+                    cw = _char_w(ch)
+                    if cw_sum + cw > width and chunk:
+                        lines.append(chunk)
+                        chunk = ch
+                        cw_sum = cw
+                    else:
+                        chunk += ch
+                        cw_sum += cw
+                cur = chunk
+                cur_w = cw_sum
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+def _dash_widths():
+    cols = max(84, get_term_cols())
+    # Cols: │ [ ] 1234 │ HH:MM:SS │ FRONTIER │ ACTION │ MESSAGE │
+    # Overhead: 6 borders (6) + 5*(2 padding spaces = 10) + w1(8)+w2(8)+w3(8)+w4(6) = 46; keep 2-col safety margin
+    msg_w = max(28, cols - 48)
+    return 8, 8, 8, 6, msg_w
+
+def _box_line(left, mid, right, fill="─"):
+    w1, w2, w3, w4, w5 = _dash_widths()
+    return (
+        f"{C_BORDER}{left}"
+        f"{fill*(w1+2)}{mid}{fill*(w2+2)}{mid}{fill*(w3+2)}{mid}{fill*(w4+2)}{mid}{fill*(w5+2)}"
+        f"{right}{C_RESET}"
+    )
+
+_IS_TTY = sys.stdout.isatty()
+_HEADER_ROWS = 6
+_ALT_SCREEN_ON = False
+_PAUSED = False
+_VIEW_BOTTOM_IDX = -1     # index in _event_history of bottom-most visible event (-1 = follow tail)
+_CURSOR_NUM = None        # highlighted event num for Space / arrow-key picking
+_SCREEN_ROW_MAP = {}      # terminal 1-based row y -> event num (for direct click-to-tick!)
+_DIRTY_FRAME = False
+_LAST_REDRAW_TS = 0.0
+_event_history = []        # list of dicts: {num, ts, who, action, message, meta}
+_ticked_nums = []          # ordered list of ticked row numbers
+_recent_dedup = {}         # (who, act, clean_text) -> monotonic ts (3s cross-source dedup)
+
+def _enter_alt_screen():
+    pass
+
+def _leave_alt_screen():
+    if _IS_TTY:
+        rows = get_term_rows()
+        sys.stdout.write(f"\033[r\033[?25h\033[{rows};1H\n")
+        sys.stdout.flush()
+
+def _reset_scroll_region():
+    _leave_alt_screen()
+
+def _build_header_lines():
+    w1, w2, w3, w4, w5 = _dash_widths()
+    total_inner = (w1 + 2) + (w2 + 2) + (w3 + 2) + (w4 + 2) + (w5 + 2) + 4
+    title = (
+        "BACKGROUND JOBS DASHBOARD (noise-free)"
+        if bg_only else (
+            "DELEGATED SUBAGENTS DASHBOARD"
+            if subagents_only else
+            "CLUSTER AI OBSERVABILITY STREAM  |  FRONTIER ($) • LOCAL ($0) • BG JOB"
+        )
+    )
+    keys_hint = "Native Scroll Enabled  |  Mark/Explain in Portal: http://portal.lan:8000/?tab=agent-watch  |  [q / Ctrl+C] Quit"
+    return [
+        f"{C_BORDER}┌{'─'*total_inner}┐{C_RESET}",
+        f"{C_BORDER}│{C_RESET} {C_BOLD}{C_BCYAN}{_fit_disp(title, total_inner-2)}{C_RESET} {C_BORDER}│{C_RESET}",
+        f"{C_BORDER}│{C_RESET} {C_BYELLOW}{_fit_disp(keys_hint, total_inner-2)}{C_RESET} {C_BORDER}│{C_RESET}",
+        _box_line("├", "┬", "┤"),
+        (
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'#':<{w1}}{C_RESET} "
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'TIME':<{w2}}{C_RESET} "
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'WHO':<{w3}}{C_RESET} "
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'ACTION':<{w4}}{C_RESET} "
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'MESSAGE':<{w5}}{C_RESET} {C_BORDER}│{C_RESET}"
+        ),
+        _box_line("├", "┼", "┤"),
+    ]
+
+def _print_dashboard_header(is_repeat=False):
+    if _IS_TTY:
+        sys.stdout.write("\033[r\033[2J\033[1;1H")
+    for ln in _build_header_lines():
+        print(ln, flush=True)
+    if _IS_TTY:
+        rows = get_term_rows()
+        if rows > _HEADER_ROWS + 3:
+            sys.stdout.write(f"\033[{_HEADER_ROWS + 1};{rows}r\033[{_HEADER_ROWS + 1};1H")
+            sys.stdout.flush()
+
+def _on_resize(*_):
+    if _IS_TTY:
+        rows = get_term_rows()
+        if rows > _HEADER_ROWS + 3:
+            sys.stdout.write(f"\033[s\033[{_HEADER_ROWS + 1};{rows}r\033[u")
+            sys.stdout.flush()
+
+try:
+    signal.signal(signal.SIGWINCH, _on_resize)
+except Exception:
+    pass
+
+_print_dashboard_header()
 
 if not t_files:
-    print(f"{C_YELLOW}  [STANDBY] Waiting for Antigravity conversation in {brain_dir}...{C_RESET}", flush=True)
     while not t_files:
         time.sleep(2.5)
         t_files = all_transcripts()
-    print(f"{C_GREEN}  [CONNECTED] Detected active Antigravity conversation — streaming live activity...{C_RESET}", flush=True)
 
 for tf in t_files[:20]:
     cid = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(tf))))
@@ -291,53 +651,269 @@ if target_conv:
 elif primary_id not in conv_meta:
     conv_meta[primary_id] = {"role": "Agent", "is_subagent": False, "parent": None}
 
-print(f"  Active Agent : {C_BOLD}{C_CYAN}{primary_id[:18]}{C_RESET}", flush=True)
-all_subs = [f"{cid[:8]} ({m['role']})" for cid, m in conv_meta.items() if m.get("is_subagent")]
-if all_subs:
-    print(f"  Subagents    : {C_MAG}{', '.join(all_subs[:5])}{C_RESET}", flush=True)
-else:
-    wait_note = "Standing by — will stream immediately when invoke_subagent is called" if subagents_only else "None yet (auto-attaches on invoke_subagent)"
-    print(f"  Subagents    : {C_DIM}{wait_note}{C_RESET}", flush=True)
-print(rule_line("-"), flush=True)
+AUDIT_LOG_PATH = os.path.expanduser("~/.local/share/antigravity-tools/watch-activity.jsonl")
+TICK_REVIEW_PATH = os.path.expanduser("~/.local/share/antigravity-tools/watch-ticked-review.md")
+WHO_COLORS = {
+    "FRONTIER": f"{C_BOLD}{C_BCYAN}",
+    "SUB-FRNT": f"{C_BOLD}{C_BRED}",
+    "LOCAL":    f"{C_BOLD}{C_BMAG}",
+    "SUB-LOC":  f"{C_BOLD}{C_BGREEN}",
+    "BG JOB":   f"{C_BOLD}{C_BYELLOW}",
+}
+ACTION_COLORS = {
+    "USER":  f"{C_BOLD}{C_BBLUE}",
+    "THINK": C_MAG,
+    "TOOL":  C_BYELLOW,
+    "REPLY": C_BGREEN,
+    "SPAWN": f"{C_BOLD}{C_BMAG}",
+    "START": C_BYELLOW,
+    "LOG":   C_CYAN,
+    "DONE":  C_BGREEN,
+    "ERROR": f"{C_BOLD}{C_BRED}",
+}
 
-def badge_for(conv_id, compact=False):
-    meta = conv_meta.get(conv_id, {})
-    if compact:
-        short = conv_id[:4]
-        if meta.get("is_subagent"):
-            return f"{C_BOLD}{C_MAG}[SUB {short}]{C_RESET}"
-        return f"{C_BOLD}{C_CYAN}[AGY {short}]{C_RESET}"
-    short = conv_id[:8]
-    if meta.get("is_subagent"):
-        return f"{C_BOLD}{C_MAG}[SUBAGENT {short}]{C_RESET}"
-    return f"{C_BOLD}{C_CYAN}[AGENT    {short}]{C_RESET}"
+_REAL_ERROR_RE = re.compile(
+    r"(?:\b(?:fail(?:ed|ure)?|traceback|exception|alert|critical|permission denied|oomkilled)\b|\bhttp\s+(?:429|50[0-9])\b|\berror\s*:|❌)",
+    re.IGNORECASE,
+)
+_REAL_OK_RE = re.compile(
+    r"(?:\b(?:passed|completed|healthy|synced|up\s*\(http\s*200\))\b|\bok\||✅)",
+    re.IGNORECASE,
+)
+_PURE_SEP_RE = re.compile(r"^[\s\-=_.~*─━═│|+]{4,}$")
 
-def make_prefix(conv_id, idx, color, icon_label_wide, icon_label_compact):
-    cols = get_term_cols()
-    label = (icon_label_compact if cols < 85 else icon_label_wide).strip()
-    b = badge_for(conv_id, compact=(cols < 85))
-    return f"[{ts()}] {b} [S{idx}] {color}{label}{C_RESET}:"
+def _story_msg_color(who_key, act_key, text):
+    # Strip benign CLI flags like -o LogLevel=ERROR before classifying severity
+    sanitized = re.sub(r"LogLevel=ERROR|2>/dev/null|--no-error", "", text or "", flags=re.IGNORECASE)
+    lo = sanitized.lower()
+    if act_key == "ERROR" or _REAL_ERROR_RE.search(sanitized):
+        return f"{C_BOLD}{C_BRED}"
+    if act_key == "DONE" or _REAL_OK_RE.search(sanitized):
+        return C_BGREEN
+    if any(k in lo for k in ("warn", "stale", "retry", "deferred", "stage ")):
+        return C_BYELLOW
+    if "leave alone (ready)" in lo:
+        return C_DIM
+    if act_key == "USER":
+        return f"{C_BOLD}{C_WHITE}"
+    if act_key == "THINK":
+        return C_MAG
+    if act_key == "TOOL":
+        return C_BCYAN if who_key in ("LOCAL", "SUB-LOC") else C_YELLOW
+    if act_key == "REPLY":
+        return C_BGREEN if who_key in ("FRONTIER", "SUB-FRNT") else C_BCYAN
+    if act_key in ("START", "SPAWN"):
+        return C_BYELLOW if who_key == "BG JOB" else C_BMAG
+    return C_BCYAN if who_key == "BG JOB" else C_WHITE
 
-def print_wrapped(prefix, msg_text, color_cont=""):
-    cols = get_term_cols()
-    indent_str = "  "
-    avail = max(24, cols - len(indent_str) - 2)
-    print(prefix, flush=True)
-    clean_text = " ".join(ln.strip() for ln in (msg_text or "").splitlines() if ln.strip())
-    if len(clean_text) > 320:
-        clean_text = clean_text[:317] + "..."
-    if not clean_text:
+def _record_audit(who, action, msg, meta=None):
+    try:
+        os.makedirs(os.path.dirname(AUDIT_LOG_PATH), exist_ok=True)
+        if os.path.isfile(AUDIT_LOG_PATH) and os.path.getsize(AUDIT_LOG_PATH) > 5 * 1024 * 1024:
+            os.replace(AUDIT_LOG_PATH, AUDIT_LOG_PATH + ".1")
+        rec = {"ts": datetime.now().isoformat(timespec="seconds"), "who": who, "action": action, "message": msg}
+        if meta:
+            rec.update({k: v for k, v in meta.items() if v is not None})
+        with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as af:
+            af.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+def _print_row(num, t_str, who_key, act_key, clean_text, ticked=False):
+    w1, w2, w3, w4, w5 = _dash_widths()
+    wc = WHO_COLORS.get(who_key, C_CYAN)
+    ac = ACTION_COLORS.get(act_key, C_WHITE)
+    mc = _story_msg_color(who_key, act_key, clean_text)
+    if ticked:
+        num_cell = f"{C_BOLD}{C_BGREEN}[✓]{num:>5}{C_RESET}"
+    else:
+        num_cell = f"{C_GRAY}[ ]{num:>5}{C_RESET}"
+    wrapped = _wrap_disp(clean_text, w5)
+    for idx_w, part in enumerate(wrapped):
+        pad_msg = _fit_disp(part, w5)
+        if idx_w == 0:
+            print(
+                f"{C_BORDER}│{C_RESET} {num_cell} "
+                f"{C_BORDER}│{C_RESET} {C_GRAY}{t_str:<{w2}}{C_RESET} "
+                f"{C_BORDER}│{C_RESET} {wc}{who_key:<{w3}}{C_RESET} "
+                f"{C_BORDER}│{C_RESET} {ac}{act_key:<{w4}}{C_RESET} "
+                f"{C_BORDER}│{C_RESET} {mc}{pad_msg}{C_RESET} {C_BORDER}│{C_RESET}",
+                flush=True,
+            )
+        else:
+            print(
+                f"{C_BORDER}│{C_RESET} {' '*w1} "
+                f"{C_BORDER}│{C_RESET} {' '*w2} "
+                f"{C_BORDER}│{C_RESET} {' '*w3} "
+                f"{C_BORDER}│{C_RESET} {' '*w4} "
+                f"{C_BORDER}│{C_RESET} {mc}{pad_msg}{C_RESET} {C_BORDER}│{C_RESET}",
+                flush=True,
+            )
+    print(_box_line("├", "┼", "┤"), flush=True)
+
+def emit_event(who, action, msg_text, meta=None, color_msg=""):
+    stripped = ANSI_RE.sub("", msg_text or "")
+    stripped = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", stripped)
+    clean_text = " ".join(ln.strip() for ln in stripped.splitlines() if ln.strip())
+    if not clean_text or not re.search(r"[A-Za-z0-9]", clean_text) or _PURE_SEP_RE.match(clean_text):
         return
-    wrapped = textwrap.wrap(clean_text, width=avail, break_long_words=True, break_on_hyphens=False)
-    if not wrapped:
-        wrapped = [clean_text[:avail]]
-    for line_part in wrapped:
-        print(f"{indent_str}{color_cont}{line_part}{C_RESET if color_cont else ''}", flush=True)
+    # Self-echo guard: never re-ingest watch-agent's own rendered table output
+    if "│" in clean_text and ("BG JOB" in clean_text or "FRONTIER" in clean_text or "[ ]" in clean_text or "CLUSTER AI OBSERVABILITY" in clean_text):
+        return
+    who_key = (who or "FRONTIER").upper()[:8]
+    act_key = (action or "LOG").upper()[:6]
+    # 3-second cross-source deduplication (prevents task-*.log + live-cmd.log double-printing)
+    now_m = time.monotonic()
+    dkey = (who_key, act_key, clean_text)
+    if (now_m - _recent_dedup.get(dkey, 0.0)) < 3.0:
+        return
+    _recent_dedup[dkey] = now_m
+    if len(_recent_dedup) > 512:
+        cutoff = now_m - 5.0
+        for k in [k for k, v in _recent_dedup.items() if v < cutoff]:
+            _recent_dedup.pop(k, None)
+    _record_audit(who, action, clean_text, meta=meta)
+    if len(clean_text) > 360:
+        clean_text = clean_text[:357] + "..."
+    t_str = ts()
+    num = len(_event_history) + 1
+    _event_history.append({
+        "num": num, "ts": t_str, "who": who_key, "action": act_key,
+        "message": clean_text, "meta": meta or {},
+    })
+    if len(_event_history) > 2000:
+        _event_history.pop(0)
+    _print_row(num, t_str, who_key, act_key, clean_text, ticked=False)
+
+def _explain_single_item(ev):
+    msg = ev["message"]
+    lo = msg.lower()
+    who = ev["who"]
+    act = ev["action"]
+    meta = ev.get("meta") or {}
+    # Try $0 local-reasoning (Mac Studio Metal) for concise 1-2 sentence explanation
+    try:
+        payload = json.dumps({
+            "model": "local-reasoning",
+            "max_tokens": 110,
+            "temperature": 0.1,
+            "messages": [
+                {"role": "system", "content": "You are a concise Ubuntu/K3s cluster SRE assistant. In 1-2 short sentences, explain what this dashboard event means, whether it indicates an issue, and the recommended next step. /no_think"},
+                {"role": "user", "content": f"WHO={who} ACTION={act} MESSAGE={msg} META={json.dumps(meta)[:240]}"},
+            ],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "http://192.168.1.150:30089/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json", "Authorization": "Bearer local-airtight"},
+        )
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+            txt = (((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+            if txt:
+                return " ".join(txt.splitlines())[:280]
+    except Exception:
+        pass
+    # Deterministic cluster-aware fallback explanation
+    if "429" in lo:
+        return "Upstream cloud API rate/quota limit (HTTP 429). Wait for quota reset or route work to $0 LOCAL models."
+    if "503" in lo or "rfc_communication_failure" in lo or "offline_fallback" in lo:
+        return "SAP S/4HANA RFC on tower (192.168.1.151) was unreachable. Verify SAPHDB_02 and SAPS4H_00/01 are started."
+    if "error" in lo or "fail" in lo or act == "ERROR":
+        return f"Failure/error recorded during {who} {act}. Inspect the associated command/log and remediate root cause."
+    if who in ("FRONTIER", "SUB-FRNT"):
+        toks = meta.get("input_tokens") or meta.get("output_tokens")
+        tok_note = f" (in={meta.get('input_tokens', 0)}, cache={meta.get('cache_read_tokens', 0)}, out={meta.get('output_tokens', 0)})" if toks else ""
+        return f"Metered cloud {who} {act} step{tok_note}. Consider delegating routine edits/checks to $0 LOCAL OpenCode."
+    if who in ("LOCAL", "SUB-LOC"):
+        return f"Zero-cost local GPU {who} {act} step (no Frontier quota consumed)."
+    return f"Background job {act} activity on the cluster (meta: conv={str(meta.get('conv_id',''))[:8]}, task={meta.get('task_id','')}, pid={meta.get('pid','')})."
+
+def _render_ticked_explanations():
+    if not _ticked_nums:
+        return
+    ev_by_num = {e["num"]: e for e in _event_history}
+    w1, w2, w3, w4, w5 = _dash_widths()
+    total_inner = (w1 + 2) + (w2 + 2) + (w3 + 2) + (w4 + 2) + (w5 + 2) + 4
+    print(_box_line("└", "┴", "┘"), flush=True)
+    print(f"\n{C_BORDER}┌{'─'*total_inner}┐{C_RESET}", flush=True)
+    hdr = f"✓ TICKED ITEMS EXPLANATION SUMMARY ({len(_ticked_nums)} marked)"
+    print(f"{C_BORDER}│{C_RESET} {C_BOLD}{C_BGREEN}{hdr[:total_inner-2]:<{total_inner-2}}{C_RESET} {C_BORDER}│{C_RESET}", flush=True)
+    print(f"{C_BORDER}├{'─'*total_inner}┤{C_RESET}", flush=True)
+    md_lines = [f"# Watch-Agent Ticked Items Review ({datetime.now().isoformat(timespec='seconds')})\n"]
+    for n in _ticked_nums:
+        ev = ev_by_num.get(n)
+        if not ev:
+            continue
+        expl = _explain_single_item(ev)
+        meta_s = ", ".join(f"{k}={v}" for k, v in (ev.get("meta") or {}).items() if v is not None)
+        head_ln = f"✓ #{n} [{ev['ts']}] {ev['who']} / {ev['action']}: {ev['message']}"
+        for p in textwrap.wrap(head_ln, width=total_inner - 2) or [head_ln]:
+            print(f"{C_BORDER}│{C_RESET} {C_BOLD}{C_BYELLOW}{p:<{total_inner-2}}{C_RESET} {C_BORDER}│{C_RESET}", flush=True)
+        for p in textwrap.wrap(f"  → {expl}", width=total_inner - 2) or [expl]:
+            print(f"{C_BORDER}│{C_RESET} {C_WHITE}{p:<{total_inner-2}}{C_RESET} {C_BORDER}│{C_RESET}", flush=True)
+        if meta_s:
+            for p in textwrap.wrap(f"  [meta] {meta_s}", width=total_inner - 2):
+                print(f"{C_BORDER}│{C_RESET} {C_GRAY}{p:<{total_inner-2}}{C_RESET} {C_BORDER}│{C_RESET}", flush=True)
+        print(f"{C_BORDER}├{'─'*total_inner}┤{C_RESET}", flush=True)
+        md_lines.append(f"- **#{n} [{ev['ts']}] `{ev['who']}` `{ev['action']}`**: {ev['message']}\n  - **Explanation**: {expl}\n  - **Meta**: `{meta_s}`\n")
+    print(f"{C_BORDER}└{'─'*total_inner}┘{C_RESET}", flush=True)
+    try:
+        os.makedirs(os.path.dirname(TICK_REVIEW_PATH), exist_ok=True)
+        with open(TICK_REVIEW_PATH, "w", encoding="utf-8") as mf:
+            mf.write("\n".join(md_lines) + "\n")
+        print(f"{C_DIM}  Saved ticked review -> {TICK_REVIEW_PATH}{C_RESET}", flush=True)
+    except Exception:
+        pass
+
+def _who_for_step(conv_id, obj):
+    meta = conv_meta.get(conv_id, {})
+    mdl = str(obj.get("model") or "").lower()
+    is_local = any(k in mdl for k in ("local", "qwen", "llama", "deepseek-r1-distill", "ollama"))
+    if meta.get("is_subagent"):
+        return "SUB-LOC" if is_local else "SUB-FRNT"
+    return "LOCAL" if is_local else "FRONTIER"
+
+def _fmt_tok(n):
+    try:
+        v = int(n or 0)
+    except Exception:
+        return "0"
+    if v >= 1000:
+        return f"{v / 1000.0:.1f}k"
+    return str(v)
+
+def _frontier_tok_suffix(obj, who, parts_done):
+    if who not in ("FRONTIER", "SUB-FRNT") or "tok_shown" in parts_done:
+        return ""
+    in_t = int(obj.get("input_tokens") or 0)
+    out_t = int(obj.get("output_tokens") or 0)
+    cache_t = int(obj.get("cache_read_tokens") or 0)
+    if not (in_t or out_t or cache_t):
+        return ""
+    parts_done.add("tok_shown")
+    bits = [f"in:{_fmt_tok(in_t)}"]
+    if cache_t:
+        bits.append(f"cache:{_fmt_tok(cache_t)}")
+    bits.append(f"out:{_fmt_tok(out_t)}")
+    return f" [tok {' '.join(bits)}]"
+
+def _first_meaningful_reply_line(text):
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.lower().startswith("conversation id:"):
+            continue
+        return s.lstrip("#").strip()
+    return ""
 
 def format_step(conv_id, obj):
     meta = conv_meta.get(conv_id, {})
     is_sub = bool(meta.get("is_subagent", False))
     role_prefix = f"[{meta.get('role', 'Subagent')}] " if is_sub and meta.get("role") else ""
+    who = _who_for_step(conv_id, obj)
 
     idx = obj.get("step_index", "?")
     stype = obj.get("type", "")
@@ -346,6 +922,15 @@ def format_step(conv_id, obj):
     thinking = (obj.get("thinking") or "").strip()
     tcalls = obj.get("tool_calls") or []
     parts_done = seen_parts.setdefault((conv_id, idx), set())
+    audit_meta = {
+        "conv_id": conv_id,
+        "step": idx,
+        "model": obj.get("model"),
+        "metered_frontier": who in ("FRONTIER", "SUB-FRNT"),
+        "input_tokens": obj.get("input_tokens"),
+        "cache_read_tokens": obj.get("cache_read_tokens"),
+        "output_tokens": obj.get("output_tokens"),
+    }
 
     if stype in ("USER_INPUT", "SYSTEM_MESSAGE"):
         if "input" in parts_done:
@@ -356,28 +941,24 @@ def format_step(conv_id, obj):
             return
         parts_done.add("input")
         if "<SYSTEM_MESSAGE>" in content and "Task id" in content:
-            prefix = make_prefix(conv_id, idx, f"{C_BOLD}{C_GREEN}", "🔔 BG TASK DONE    ", "🔔 BG DONE ")
-            print_wrapped(prefix, "Background command finished -> resumed")
+            _record_audit("BG JOB", "DONE", "Background command resumed agent", meta=audit_meta)
+            return
         elif is_subagent_handoff:
             first = content.replace("<SYSTEM_MESSAGE>", "").replace("</SYSTEM_MESSAGE>", "").strip().splitlines()[0] if content else ""
-            prefix = make_prefix(conv_id, idx, f"{C_BOLD}{C_MAG}", "🤝 SUBAGENT MSG    ", "🤝 SUB MSG ")
-            print_wrapped(prefix, first)
+            emit_event(who if is_sub else "SUB-FRNT", "LOG", first, meta=audit_meta)
         else:
             clean = content.split("<ADDITIONAL_METADATA>")[0].replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
             clean_lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
             user_msg = " ".join(clean_lines) if clean_lines else ""
-            lbl_w = "🎯 SUBAGENT PROMPT " if is_sub else "👤 USER INPUT      "
-            lbl_c = "🎯 PROMPT  " if is_sub else "👤 INPUT   "
-            prefix = make_prefix(conv_id, idx, f"{C_BOLD}{C_BLUE}", lbl_w, lbl_c)
-            print_wrapped(prefix, f"{role_prefix}{user_msg}")
+            emit_event(who, "USER", f"{role_prefix}{user_msg}", meta=audit_meta)
 
     elif stype == "PLANNER_RESPONSE":
         if thinking and "thinking" not in parts_done:
             parts_done.add("thinking")
             if not subagents_only or is_sub:
                 first_t = " ".join(ln.strip() for ln in thinking.splitlines() if ln.strip())
-                prefix = make_prefix(conv_id, idx, C_MAG, "🧠 THINKING        ", "🧠 THINK   ")
-                print_wrapped(prefix, f"{role_prefix}{first_t}")
+                tok_s = _frontier_tok_suffix(obj, who, parts_done)
+                emit_event(who, "THINK", f"{role_prefix}{first_t}{tok_s}", meta=audit_meta)
         for tc_i, tc in enumerate(tcalls):
             tc_key = f"tool_{tc_i}"
             if tc_key in parts_done:
@@ -394,37 +975,68 @@ def format_step(conv_id, obj):
                 role = args.get("Role") or "Subagent"
                 t_type = args.get("TypeName") or "self"
                 prompt_preview = " ".join(ln.strip() for ln in (args.get("Prompt") or "").strip().splitlines() if ln.strip())
-                prefix = make_prefix(conv_id, idx, f"{C_BOLD}{C_MAG}", "🚀 SPAWN SUBAGENT  ", "🚀 SPAWN   ")
-                print_wrapped(prefix, f"{role} (type={t_type}) — {prompt_preview}")
+                emit_event(who, "SPAWN", f"{role} ({t_type}) — {prompt_preview}", meta=audit_meta)
             elif tname in ("send_message", "define_subagent", "manage_subagents"):
                 rcpt = (args.get("Recipient") or args.get("Name") or args.get("Action") or "")[:18]
                 msg = " ".join(ln.strip() for ln in (args.get("Message") or args.get("Description") or "").splitlines() if ln.strip())
-                prefix = make_prefix(conv_id, idx, C_MAG, "📨 SUBAGENT COORD  ", "📨 COORD   ")
-                print_wrapped(prefix, f"{tname} -> {rcpt} ({msg})" if msg else f"{tname} ({rcpt})")
+                emit_event(who, "TOOL", f"{tname} -> {rcpt} ({msg})" if msg else f"{tname} ({rcpt})", meta=audit_meta)
             elif not subagents_only or is_sub:
+                if tname == "update_steps":
+                    _record_audit(who, "TOOL", "update_steps", meta=audit_meta)
+                    continue
                 summary = args.get("toolSummary") or args.get("Path") or args.get("Action") or args.get("query") or ""
-                prefix = make_prefix(conv_id, idx, C_YELLOW, "⚙️  TOOL CALL       ", "⚙️  TOOL    ")
-                tool_text = f'{tname} ("{summary}")' if summary else f'{tname} ()'
-                print_wrapped(prefix, tool_text)
+                tok_s = _frontier_tok_suffix(obj, who, parts_done)
+                tool_text = (f'{tname}: {summary}' if summary else tname) + tok_s
+                emit_event(who, "TOOL", tool_text, meta=audit_meta)
         if content and "content" not in parts_done:
             parts_done.add("content")
             if not subagents_only or is_sub:
-                first_c = content.splitlines()[0]
-                lbl_w = "🏁 SUBAGENT DONE   " if is_sub else "✅ AGENT REPLY     "
-                lbl_c = "🏁 SUB DONE" if is_sub else "✅ REPLY   "
-                prefix = make_prefix(conv_id, idx, C_GREEN, lbl_w, lbl_c)
-                print_wrapped(prefix, f"{role_prefix}{first_c}")
-                if not is_sub:
-                    idle_pfx = make_prefix(conv_id, idx, f"{C_BOLD}{C_CYAN}", "⏸️  STATE           ", "⏸️  STATE   ")
-                    print_wrapped(idle_pfx, "IDLE — Waiting for user input")
-                print(rule_line("-"), flush=True)
+                first_c = _first_meaningful_reply_line(content)
+                tok_s = _frontier_tok_suffix(obj, who, parts_done)
+                emit_event(who, "REPLY", f"{role_prefix}{first_c}{tok_s}", meta=audit_meta)
 
     elif "TOOL" in stype or source == "TOOL" or stype == "GENERIC":
         if "running as a background task" in content and "bgtask" not in parts_done:
             parts_done.add("bgtask")
-            if not subagents_only or is_sub:
-                prefix = make_prefix(conv_id, idx, C_YELLOW, "⏳ BG TASK STARTED ", "⏳ BG START")
-                print_wrapped(prefix, "Streaming live log lines below...")
+            _record_audit("BG JOB", "START", "Background task launched", meta=audit_meta)
+
+def _active_bg_tasks_for_conv(cid):
+    """PRJ-1232: Return sorted list of active task-XXXX IDs for conversation `cid` so STATE never reports false IDLE."""
+    tp = find_transcript_for_cid(cid)
+    conv_dir = os.path.dirname(os.path.dirname(os.path.dirname(tp)))
+    tasks_dir = os.path.join(conv_dir, ".system_generated", "tasks")
+    if not os.path.isdir(tasks_dir):
+        return []
+    started = set()
+    finished = set()
+    if os.path.isfile(tp):
+        try:
+            st = os.stat(tp)
+            read_sz = min(st.st_size, 512 * 1024)
+            with open(tp, "rb") as tf:
+                if st.st_size > read_sz:
+                    tf.seek(st.st_size - read_sz)
+                chunk = tf.read().decode("utf-8", errors="replace")
+            for m in re.finditer(r'task id:\s*[0-9a-f-]+/(task-\d+)', chunk, re.IGNORECASE):
+                started.add(m.group(1))
+            for m in re.finditer(r'Task id\s+\\?"[0-9a-f-]+/(task-\d+)\\?"\s+finished', chunk, re.IGNORECASE):
+                finished.add(m.group(1))
+        except OSError:
+            pass
+    now_t = time.time()
+    active = []
+    for tl in sorted(glob.glob(os.path.join(tasks_dir, "task-*.log"))):
+        tid = os.path.splitext(os.path.basename(tl))[0]
+        if tid in finished:
+            continue
+        try:
+            age = max(0.0, now_t - os.stat(tl).st_mtime)
+        except OSError:
+            continue
+        if (tid in started and age <= 300.0) or age <= 15.0:
+            active.append(tid)
+    return active
+
 
 def _line_has_subagent_event(cid, raw_line):
     if conv_meta.get(cid, {}).get("is_subagent"):
@@ -434,19 +1046,23 @@ def _line_has_subagent_event(cid, raw_line):
     return False
 
 initial_printed = [0]
-_orig_print_wrapped = print_wrapped
-def print_wrapped(prefix, msg_text, color_cont=""):
+_orig_emit_event = emit_event
+def emit_event(who, action, msg_text, meta=None, color_msg=""):
     initial_printed[0] += 1
-    return _orig_print_wrapped(prefix, msg_text, color_cont)
+    return _orig_emit_event(who, action, msg_text, meta=meta, color_msg=color_msg)
 
-initial_convs = [primary_id] + [cid for cid, m in conv_meta.items() if cid != primary_id and m.get("is_subagent")]
+initial_convs = [] if bg_only else ([primary_id] + [cid for cid, m in conv_meta.items() if cid != primary_id and m.get("is_subagent")])
 for cid in initial_convs:
     tp = find_transcript_for_cid(cid)
     if not os.path.exists(tp):
         continue
     try:
-        with open(tp, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+        st_init = os.stat(tp)
+        with open(tp, "rb") as fb:
+            if st_init.st_size > 262144:
+                fb.seek(st_init.st_size - 262144)
+                fb.readline()
+            lines = fb.read().decode("utf-8", errors="replace").splitlines(True)
         if subagents_only and not conv_meta.get(cid, {}).get("is_subagent"):
             sub_indices = [idx_i for idx_i, rl in enumerate(lines) if _line_has_subagent_event(cid, rl)]
             replay_set = set(sub_indices[-10:])
@@ -479,6 +1095,8 @@ for cid in initial_convs:
                     format_step(cid, o)
                 except Exception:
                     pass
+        transcript_tail_state[tp] = ((st_init.st_mtime_ns, st_init.st_size), st_init.st_size)
+        _evict_bounded_caches()
     except Exception:
         pass
     cdir_init = os.path.dirname(os.path.dirname(os.path.dirname(tp)))
@@ -492,75 +1110,203 @@ if subagents_only and initial_printed[0] == 0:
     print(f"  [{ts()}] {C_BOLD}{C_MAG}[WATCH-SUBAGENTS]{C_RESET} 📡 Live listener ready — waiting for {C_MAG}invoke_subagent{C_RESET} / {C_MAG}[SUBAGENT]{C_RESET} activity (Ctrl+C to stop)...", flush=True)
 
 startup_mtime = time.time()
+_cached_transcripts = []
+_last_glob_ts = 0.0
+_cached_bg_tasks = []
+_last_bg_discover_ts = 0.0
+_bg_active_meta = {}       # log_path -> {"start_ts": float, "key": str, "last_line": str}
+_known_bg_procs = {}       # pid -> {"cmd": str, "start_ts": float}
+_last_proc_poll_ts = 0.0
 
-while True:
+# Prime existing background logs so startup does not flood old completed history
+for _t in discover_bg_tasks(target_conv):
+    _lp = _t["log_path"]
+    if _t["active"]:
+        task_offsets[_lp] = max(0, _t["size"] - 2048)
+        _bg_active_meta[_lp] = {"start_ts": time.time() - _t["age"], "key": f"{_t['conv_short']}/{_t['task_id']}", "conv_id": _t["conv_id"], "task_id": _t["task_id"], "last_line": ""}
+        emit_event("BG JOB", "START", f"Active background task ({_fmt_bytes(_t['size'])})", meta={"conv_id": _t["conv_id"], "task_id": _t["task_id"]})
+    else:
+        task_offsets[_lp] = _t["size"]
+
+for _pid, _info in detect_live_child_processes().items():
+    _known_bg_procs[_pid] = {"cmd": _info["cmd"], "start_ts": time.time()}
+    emit_event("BG JOB", "START", _info["cmd"], meta={"pid": _pid, "etime": _info["etime"]})
+
+sys.path.insert(0, os.path.expanduser("~/.local/share/antigravity-tools"))
+try:
+    from opencode_watch_tailer import poll_opencode_db as _poll_oc
+except Exception:
+    _poll_oc = None
+
+_tty_fd = sys.stdin.fileno() if (sys.stdin.isatty() and termios and tty) else None
+_orig_tty_attrs = None
+if _tty_fd is not None:
     try:
-        current_files = all_transcripts()
-        for tp in current_files[:12]:
-            cdir = os.path.dirname(os.path.dirname(os.path.dirname(tp)))
-            cid = os.path.basename(cdir)
-            discover_subagents_from_transcript(tp, cid)
+        _orig_tty_attrs = termios.tcgetattr(_tty_fd)
+        tty.setcbreak(_tty_fd)
+    except Exception:
+        _tty_fd = None
+        _orig_tty_attrs = None
 
-        for tp in current_files[:12]:
-            try:
-                mtime = os.path.getmtime(tp)
-            except Exception:
-                continue
-            cdir = os.path.dirname(os.path.dirname(os.path.dirname(tp)))
-            cid = os.path.basename(cdir)
-            if target_conv and cid != target_conv:
-                continue
-            if cid not in conv_meta and mtime < startup_mtime - 5:
-                continue
+def _restore_tty():
+    if _tty_fd is not None and _orig_tty_attrs is not None:
+        try:
+            termios.tcsetattr(_tty_fd, termios.TCSADRAIN, _orig_tty_attrs)
+        except Exception:
+            pass
 
-            if cid not in conv_meta:
-                conv_meta[cid] = {"role": "Agent", "is_subagent": False, "parent": None}
-                if not subagents_only:
-                    print(f"\n  [{ts()}] {C_BOLD}{C_CYAN}[AGENT    {cid[:8]}]{C_RESET} 🔗 Attached to new main Agent session: {cid}", flush=True)
+def _poll_keyboard():
+    if _tty_fd is None:
+        return False
+    try:
+        rdy, _, _ = select.select([_tty_fd], [], [], 0)
+        if not rdy:
+            return False
+        raw_bytes = os.read(_tty_fd, 16).decode("utf-8", errors="ignore")
+    except Exception:
+        return False
+    return bool(raw_bytes and raw_bytes[0].lower() == "q")
 
-            is_sub_conv = bool(conv_meta.get(cid, {}).get("is_subagent", False))
+try:
+    while True:
+        try:
+            if _poll_keyboard():
+                break
+            now_ts = time.monotonic()
+            if not bg_only:
+                if not _cached_transcripts or (now_ts - _last_glob_ts) >= 3.0:
+                    _cached_transcripts = all_transcripts()
+                    _last_glob_ts = now_ts
+                current_files = _cached_transcripts
 
-            try:
-                with open(tp, "r", encoding="utf-8", errors="replace") as f:
-                    for l in f:
+                for tp in current_files[:12]:
+                    cdir = os.path.dirname(os.path.dirname(os.path.dirname(tp)))
+                    cid = os.path.basename(cdir)
+                    discover_subagents_from_transcript(tp, cid)
+
+                for tp in current_files[:12]:
+                    try:
+                        st_cur = os.stat(tp)
+                        mtime = st_cur.st_mtime
+                    except Exception:
+                        continue
+                    cdir = os.path.dirname(os.path.dirname(os.path.dirname(tp)))
+                    cid = os.path.basename(cdir)
+                    if target_conv and cid != target_conv:
+                        continue
+                    if cid not in conv_meta and mtime < startup_mtime - 5:
+                        continue
+
+                    if cid not in conv_meta:
+                        conv_meta[cid] = {"role": "Agent", "is_subagent": False, "parent": None}
+                        _record_audit("FRONTIER", "START", "Attached to new main Agent session", meta={"conv_id": cid})
+
+                    cur_sig = (st_cur.st_mtime_ns, st_cur.st_size)
+                    prev_sig, prev_off = transcript_tail_state.get(tp, (None, 0))
+                    if cur_sig != prev_sig:
+                        seek_pos = 0
+                        if prev_sig is not None and st_cur.st_size >= prev_off and prev_off > 65536:
+                            seek_pos = prev_off - 65536
+                        elif prev_sig is None and st_cur.st_size > 131072:
+                            seek_pos = st_cur.st_size - 131072
                         try:
-                            o = json.loads(l)
-                            sidx = o.get("step_index")
-                            key = (o.get("status"), len(l))
-                            if seen_steps.get((cid, sidx)) != key:
-                                seen_steps[(cid, sidx)] = key
-                                format_step(cid, o)
+                            with open(tp, "rb") as fb:
+                                if seek_pos > 0:
+                                    fb.seek(seek_pos)
+                                    fb.readline()
+                                tail_chunk = fb.read().decode("utf-8", errors="replace")
+                            for l in tail_chunk.splitlines(True):
+                                try:
+                                    o = json.loads(l)
+                                    sidx = o.get("step_index")
+                                    key = (o.get("status"), len(l))
+                                    if seen_steps.get((cid, sidx)) != key:
+                                        seen_steps[(cid, sidx)] = key
+                                        format_step(cid, o)
+                                except Exception:
+                                    pass
+                            transcript_tail_state[tp] = (cur_sig, st_cur.st_size)
+                            _evict_bounded_caches()
                         except Exception:
                             pass
-            except Exception:
-                pass
 
-            if not subagents_only or is_sub_conv:
-                for tl in glob.glob(os.path.join(cdir, ".system_generated", "tasks", "task-*.log")):
+            # Unified Background Task Log Stream (merged watch-bg, zero heartbeat noise)
+            if not subagents_only:
+                if (now_ts - _last_bg_discover_ts) >= 1.5:
+                    _cached_bg_tasks = discover_bg_tasks(target_conv)
+                    _last_bg_discover_ts = now_ts
+                active_paths = set()
+                for bt in _cached_bg_tasks:
+                    lp = bt["log_path"]
+                    bkey = f"{bt['conv_short']}/{bt['task_id']}"
+                    if bt["active"]:
+                        active_paths.add(lp)
+                        if lp not in _bg_active_meta:
+                            _bg_active_meta[lp] = {"start_ts": time.time(), "key": bkey, "conv_id": bt["conv_id"], "task_id": bt["task_id"], "last_line": ""}
+                            if lp not in task_offsets:
+                                task_offsets[lp] = 0
+                            emit_event("BG JOB", "START", "Background task started", meta={"conv_id": bt["conv_id"], "task_id": bt["task_id"]})
                     try:
-                        sz = os.path.getsize(tl)
-                        prev = task_offsets.get(tl, 0)
-                        if tl not in task_offsets:
-                            task_offsets[tl] = 0
-                            prev = 0
-                            prefix_open = make_prefix(cid, "BG", C_YELLOW, "📂 STREAMING LOG   ", "📂 BG LOG  ")
-                            print_wrapped(prefix_open, os.path.basename(tl))
-                        if sz > prev:
-                            with open(tl, "r", encoding="utf-8", errors="replace") as tf:
+                        sz = os.path.getsize(lp)
+                    except OSError:
+                        continue
+                    prev = task_offsets.get(lp, sz if not bt["active"] else 0)
+                    if sz < prev:
+                        prev = 0
+                    if sz > prev:
+                        try:
+                            with open(lp, "r", encoding="utf-8", errors="replace") as tf:
                                 tf.seek(prev)
                                 chunk = tf.read()
-                                task_offsets[tl] = tf.tell()
+                                task_offsets[lp] = tf.tell()
+                            meta = _bg_active_meta.setdefault(lp, {"start_ts": time.time(), "key": bkey, "conv_id": bt["conv_id"], "task_id": bt["task_id"], "last_line": ""})
                             for tline in chunk.splitlines():
-                                tline_s = tline.strip()
-                                if tline_s:
-                                    prefix = make_prefix(cid, "BG", C_DIM, "📄 TASK OUTPUT     ", "📄 OUTPUT  ")
-                                    print_wrapped(prefix, tline_s)
-                    except Exception:
-                        pass
+                                tline_s = ANSI_RE.sub("", tline).strip()
+                                if _is_noise_line(tline_s):
+                                    continue
+                                if tline_s == meta.get("last_line"):
+                                    continue
+                                meta["last_line"] = tline_s
+                                emit_event("BG JOB", "LOG", tline_s, meta={"conv_id": bt["conv_id"], "task_id": bt["task_id"]})
+                        except Exception:
+                            pass
+                # Announce background task completions (once, no polling noise)
+                for done_lp in [lp for lp in list(_bg_active_meta.keys()) if lp not in active_paths]:
+                    meta = _bg_active_meta.pop(done_lp, None)
+                    if meta:
+                        try:
+                            final_sz = os.path.getsize(done_lp)
+                        except OSError:
+                            final_sz = 0
+                        elapsed = _fmt_elapsed(time.time() - meta["start_ts"])
+                        emit_event("BG JOB", "DONE", f"Completed ({elapsed}, {_fmt_bytes(final_sz)})", meta={"conv_id": meta.get("conv_id"), "task_id": meta.get("task_id")})
 
-        time.sleep(0.4)
-    except (KeyboardInterrupt, BrokenPipeError, EOFError):
-        label_stop = "Delegated Subagents Monitor" if subagents_only else "Unified Agent & Subagent Monitor"
-        print(f"\n{C_CYAN}Stopped {label_stop}.{C_RESET}", flush=True)
-        break
+                # Change-driven background child-process start/exit notifications (suppressed during active task-*.log streaming to avoid subshell churn)
+                if not active_paths and (now_ts - _last_proc_poll_ts) >= 2.0:
+                    _last_proc_poll_ts = now_ts
+                    cur_procs = detect_live_child_processes()
+                    for pid, info in cur_procs.items():
+                        if pid not in _known_bg_procs:
+                            _known_bg_procs[pid] = {"cmd": info["cmd"], "start_ts": time.time()}
+                            emit_event("BG JOB", "START", info["cmd"], meta={"pid": pid})
+                    for gone_pid in [p for p in list(_known_bg_procs.keys()) if p not in cur_procs]:
+                        pinfo = _known_bg_procs.pop(gone_pid, None)
+                        if pinfo:
+                            elapsed = _fmt_elapsed(time.time() - pinfo["start_ts"])
+                            emit_event("BG JOB", "DONE", f"Finished ({elapsed}): {pinfo['cmd']}", meta={"pid": gone_pid})
+
+            if _poll_oc and not bg_only and not subagents_only:
+                _poll_oc(ts, C_BOLD, C_CYAN, C_GREEN, C_CYAN, C_YELLOW, C_DIM, C_RED, C_RESET, emit_fn=emit_event)
+            time.sleep(0.15)
+        except (KeyboardInterrupt, BrokenPipeError, EOFError):
+            break
+finally:
+    _restore_tty()
+    _reset_scroll_region()
+    if _ticked_nums:
+        _render_ticked_explanations()
+    else:
+        print(_box_line("└", "┴", "┘"), flush=True)
+    label_stop = "Background Jobs Dashboard" if bg_only else ("Delegated Subagents Dashboard" if subagents_only else "Cluster AI Observability Dashboard")
+    print(f"{C_CYAN}Stopped {label_stop}.{C_RESET}", flush=True)
 PY

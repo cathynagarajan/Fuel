@@ -1,17 +1,17 @@
 # Kubernetes Repository Knowledge Graph
 
 - **Repository Root**: `/home/krithika/workspace/Fuel`
-- **Last Updated**: `2026-11-16T03:16:49.937198+00:00`
+- **Last Updated**: `2026-12-17T16:07:58.947746+00:00`
 - **Indexed Files**: `13`
-- **Total Graph Nodes**: `280`
-- **Total Graph Edges**: `450`
+- **Total Graph Nodes**: `529`
+- **Total Graph Edges**: `727`
 
 ## Entity Counts by Type
 
 | Entity Type | Count |
 | :--- | :---: |
-| `chat_session` | 6 |
-| `chat_turn` | 52 |
+| `chat_session` | 10 |
+| `chat_turn` | 116 |
 | `config_file` | 2 |
 | `document` | 2 |
 | `document_file` | 2 |
@@ -21,7 +21,7 @@
 | `python_function` | 1 |
 | `python_module` | 1 |
 | `shell_script` | 2 |
-| `topic_entity` | 194 |
+| `topic_entity` | 375 |
 
 ## Cluster Nodes
 
