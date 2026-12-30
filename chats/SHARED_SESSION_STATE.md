@@ -3,19 +3,19 @@
 > **Purpose**: Single source of truth shared between **Antigravity** and **Qwen** (`QWEN.md` + `rules.md` + `kg_vectors_fuel`). Both agents MUST read this file first and update it whenever pulling weekly fuel surcharges so mode switches (`use qwen` / `stop qwen`) never lose context.
 
 - **Developer Preferred Name**: **Cathy**
-- **Last Synced**: `2026-12-17`
+- **Last Synced**: `2026-12-30`
 
 ---
 
-## 1. Latest Pulled Weekly Fuel Surcharge Rates (Week of Monday, December 14, 2026 — Pulled Dec 17, 2026)
+## 1. Latest Pulled Weekly Fuel Surcharge Rates (Week of December 28–29, 2026 — Pulled Dec 30, 2026)
 
 | Carrier / Source | Category | Effective Date | Avg. OHD Price | Rate / Price |
 | :--- | :--- | :--- | :--- | :--- |
-| **Oceanex** | Full Load TL2 (10,000 – 54,999 lbs) | December 14, 2026 *(Prior 12/07: `101.0%`)* | — | **`99.7%`** |
-| **CN 7404** | Intra-Canada (Weekly Intermodal) | December 14, 2026 | *Pending browser paste (`cn.ca` Vercel Security Checkpoint)* | *Pending browser paste* |
+| **Kalibrate (Tuesday Release)** | Row 81: Canada Ave(V) – Diesel Retail (Incl. Tax) | Tuesday, December 29, 2026 (`12/29`) *(Prior `12/22`: `200.0 c/L`; `12/15`: `205.1 c/L`)* | — | **`199.0 c/L`** (`199`) |
+| **Oceanex** | Full Load TL2 (10,000 – 54,999 lbs) | December 28, 2026 *(Prior `12/21`: `93.6%`)* | — | **`90.7%`** |
+| **CN 7404** | Intra-Canada (Weekly Intermodal) | December 28, 2026 | *Pending browser paste (`cn.ca` Vercel Security Checkpoint)* | *Pending browser paste* |
 | **CN 7405** | Intra-Canada (Monthly Intermodal) | December 2026 | **`$6.252`** | **`40.18%`** |
-| **Bison Transport** | Intermodal (Within Canada) | December 1 – 15, 2026 *(PDF Week: Dec 14 – 20, 2026)* | — | **`41.48%`** |
-| **Kalibrate (Tuesday Release)** | Row 81: Canada Ave(V) – Diesel Retail (Incl. Tax) | Tuesday, December 15, 2026 (`12/15`) | — | **`205.1 c/L`** |
+| **Bison Transport** | Intermodal (Within Canada) | December 16 – 31, 2026 *(Prior Dec 1–15: `41.48%`)* | — | **`38.40%`** |
 
 ---
 

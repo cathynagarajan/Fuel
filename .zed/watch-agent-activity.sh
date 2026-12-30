@@ -54,6 +54,21 @@ TTY_FILE="/tmp/${MODE_NAME}_${USER_SAFE}.tty"
 
 # Non-status interactive runs replace only the same user+mode monitor instance
 if [ "$TARGET_ARG" != "--status" ] && [ "$TARGET_ARG" != "--once" ] && [ "$TARGET_ARG" != "--all" ] && [ "$SECOND_ARG" != "--status" ] && [ "$SECOND_ARG" != "--once" ] && [ "$SECOND_ARG" != "--all" ]; then
+    if [ "$MODE_NAME" = "zedCheck" ]; then
+        LEGACY_PID_FILE="/tmp/zedCheck.pid"
+        if [ -f "$LEGACY_PID_FILE" ]; then
+            OLD_PID="$(cat "$LEGACY_PID_FILE" 2>/dev/null || true)"
+            if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+                CMDLINE="$(tr '\0' ' ' < "/proc/$OLD_PID/cmdline" 2>/dev/null || true)"
+                if printf '%s' "$CMDLINE" | grep -qE "zedCheck|watch-agent-activity\.sh" && ! printf '%s' "$CMDLINE" | grep -qE "zedSubagents|zedBg|watch-subagent|watch-bg|--subagents|--bg|--status|--once"; then
+                    if [ ! -t 0 ]; then
+                        exit 0
+                    fi
+                    kill "$OLD_PID" 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
     if [ -f "$PID_FILE" ]; then
         OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
         if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && kill -0 "$OLD_PID" 2>/dev/null; then
@@ -65,12 +80,21 @@ if [ "$TARGET_ARG" != "--status" ] && [ "$TARGET_ARG" != "--once" ] && [ "$TARGE
     fi
     printf "\033]0;%s\007" "$MODE_NAME"
     echo "$$" > "$PID_FILE" 2>/dev/null || true
-    tty 2>/dev/null > "$TTY_FILE" || true
+    CUR_TTY="$(tty 2>/dev/null || true)"
+    if [ -n "$CUR_TTY" ] && [ "${CUR_TTY#/dev/}" != "$CUR_TTY" ]; then
+        printf '%s\n' "$CUR_TTY" > "$TTY_FILE" 2>/dev/null || true
+    fi
+    if [ "$MODE_NAME" = "zedCheck" ]; then
+        echo "$$" > "/tmp/zedCheck.pid" 2>/dev/null || true
+        if [ -n "$CUR_TTY" ] && [ "${CUR_TTY#/dev/}" != "$CUR_TTY" ]; then
+            printf '%s\n' "$CUR_TTY" > "/tmp/zedCheck.tty" 2>/dev/null || true
+        fi
+    fi
 fi
 
 PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
 exec -a "$MODE_NAME" "$PYTHON_BIN" - "$BRAIN_DIR" "$TARGET_ARG" "$MODE_NAME" "$SUBAGENTS_ONLY" "$PID_FILE" "$SECOND_ARG" "$BG_ONLY" <<'PY'
-import sys, os, glob, json, time, re, shutil, textwrap, subprocess, select, signal, urllib.request, unicodedata
+import sys, os, glob, json, time, re, shutil, socket, textwrap, subprocess, select, signal, urllib.request, unicodedata
 from datetime import datetime
 try:
     import termios, tty
@@ -447,6 +471,7 @@ if status_only:
     mode_lbl = "bg_only" if bg_only else ("subagents_only" if subagents_only else "unified")
     print(json.dumps({
         "ok": True,
+        "snapshot": "watch-bg snapshot" if bg_only else f"{mode_name} snapshot",
         "mode": mode_lbl,
         "session_name": mode_name,
         "brain_dir": brain_dir,
@@ -480,6 +505,8 @@ def _char_w(ch):
     o = ord(ch)
     if o < 32 or (0xFE00 <= o <= 0xFE0F) or unicodedata.combining(ch):
         return 0
+    if (0x2500 <= o <= 0x257F) or ch in "•✓✔×":
+        return 1
     if unicodedata.east_asian_width(ch) in ("W", "F") or o >= 0x1F300:
         return 2
     return 1
@@ -540,11 +567,14 @@ def _wrap_disp(s, width):
     return lines or [""]
 
 def _dash_widths():
-    cols = max(84, get_term_cols())
-    # Cols: │ [ ] 1234 │ HH:MM:SS │ FRONTIER │ ACTION │ MESSAGE │
-    # Overhead: 6 borders (6) + 5*(2 padding spaces = 10) + w1(8)+w2(8)+w3(8)+w4(6) = 46; keep 2-col safety margin
-    msg_w = max(28, cols - 48)
-    return 8, 8, 8, 6, msg_w
+    avail = max(60, get_term_cols()) - 1
+    if avail >= 83:
+        w1, w2, w3, w4 = 8, 8, 8, 6
+        msg_w = max(12, avail - 46)
+    else:
+        w1, w2, w3, w4 = 6, 8, 7, 5
+        msg_w = max(10, avail - 42)
+    return w1, w2, w3, w4, msg_w
 
 def _box_line(left, mid, right, fill="─"):
     w1, w2, w3, w4, w5 = _dash_widths()
@@ -554,8 +584,12 @@ def _box_line(left, mid, right, fill="─"):
         f"{right}{C_RESET}"
     )
 
+def _empty_pipe_row():
+    w1, w2, w3, w4, w5 = _dash_widths()
+    return f"{C_BORDER}│{C_RESET} {' ' * w1} {C_BORDER}│{C_RESET} {' ' * w2} {C_BORDER}│{C_RESET} {' ' * w3} {C_BORDER}│{C_RESET} {' ' * w4} {C_BORDER}│{C_RESET} {' ' * w5} {C_BORDER}│{C_RESET}"
+
 _IS_TTY = sys.stdout.isatty()
-_HEADER_ROWS = 6
+_HEADER_ROWS = 7
 _ALT_SCREEN_ON = False
 _PAUSED = False
 _VIEW_BOTTOM_IDX = -1     # index in _event_history of bottom-most visible event (-1 = follow tail)
@@ -579,53 +613,202 @@ def _leave_alt_screen():
 def _reset_scroll_region():
     _leave_alt_screen()
 
+_CURRENT_PRJ = "ACTIVE"
+_LAST_PRJ_PROBE_TS = 0.0
+_CACHED_STATE_PILL = "LIVE"
+_LAST_STATE_PILL_TS = 0.0
+_PRJ_TOKEN_RE = re.compile(r"\b(PRJ-\d{4})\b")
+_body_cursor_row = _HEADER_ROWS + 1
+
+def _detect_state_pill():
+    global _CACHED_STATE_PILL, _LAST_STATE_PILL_TS
+    now_m = time.monotonic()
+    if (now_m - _LAST_STATE_PILL_TS) < 2.0:
+        return _CACHED_STATE_PILL
+    _LAST_STATE_PILL_TS = now_m
+    try:
+        act = [t["task_id"] for t in discover_bg_tasks(target_conv) if t.get("active")]
+        _CACHED_STATE_PILL = f"RUNNING [BG {act[0]}]" if act else "LIVE"
+    except Exception:
+        _CACHED_STATE_PILL = "LIVE"
+    return _CACHED_STATE_PILL
+
+def _detect_active_prj():
+    global _CURRENT_PRJ, _LAST_PRJ_PROBE_TS
+    for ev in reversed(_event_history[-40:]):
+        m = _PRJ_TOKEN_RE.search(ev.get("message") or "")
+        if m:
+            _CURRENT_PRJ = m.group(1)
+            return _CURRENT_PRJ
+    now_m = time.monotonic()
+    if (now_m - _LAST_PRJ_PROBE_TS) < 5.0:
+        return _CURRENT_PRJ
+    _LAST_PRJ_PROBE_TS = now_m
+    try:
+        logs = sorted(glob.glob("/tmp/local-agent-PRJ-*.log"), key=os.path.getmtime, reverse=True)
+        if logs:
+            m = _PRJ_TOKEN_RE.search(os.path.basename(logs[0]))
+            if m:
+                _CURRENT_PRJ = m.group(1)
+                return _CURRENT_PRJ
+    except Exception:
+        pass
+    return _CURRENT_PRJ
+
 def _build_header_lines():
     w1, w2, w3, w4, w5 = _dash_widths()
     total_inner = (w1 + 2) + (w2 + 2) + (w3 + 2) + (w4 + 2) + (w5 + 2) + 4
-    title = (
-        "BACKGROUND JOBS DASHBOARD (noise-free)"
-        if bg_only else (
-            "DELEGATED SUBAGENTS DASHBOARD"
-            if subagents_only else
-            "CLUSTER AI OBSERVABILITY STREAM  |  FRONTIER ($) • LOCAL ($0) • BG JOB"
-        )
-    )
-    keys_hint = "Native Scroll Enabled  |  Mark/Explain in Portal: http://portal.lan:8000/?tab=agent-watch  |  [q / Ctrl+C] Quit"
+    inner_txt_w = total_inner - 2
+    mode_suffix = ""
+    if bg_only:
+        mode_suffix = "  •  [MODE: BG-ONLY]"
+    elif subagents_only:
+        mode_suffix = "  •  [MODE: SUBAGENTS-ONLY]"
+    title = f"QUARKS AI LAB • UNIFIED AGENT MONITOR{mode_suffix}"
+    host_short = (socket.gethostname() or "cluster").split(".")[0]
+    prj_pill = _detect_active_prj()
+    state_pill = _detect_state_pill()
+    status_pills = f"[HOST: {host_short}]  [SESSION: {mode_name}]  [MODEL: FRONTIER + LOCAL ($0)]  [PRJ: {prj_pill}]  [STATE: {state_pill}]"
+    portal_url = "http://portal.lan:8000/?tab=agent-watch"
+    keys_plain = f"Portal: {portal_url}  |  Keys: [r] Redraw  [q / Ctrl+C] Quit  |  Native Scroll"
+    fitted_keys = _fit_disp(keys_plain, inner_txt_w)
+    if _IS_TTY and portal_url in fitted_keys:
+        osc8_url = f"\033]8;;{portal_url}\033\\{portal_url}\033]8;;\033\\"
+        fitted_keys = fitted_keys.replace(portal_url, osc8_url, 1)
     return [
         f"{C_BORDER}┌{'─'*total_inner}┐{C_RESET}",
-        f"{C_BORDER}│{C_RESET} {C_BOLD}{C_BCYAN}{_fit_disp(title, total_inner-2)}{C_RESET} {C_BORDER}│{C_RESET}",
-        f"{C_BORDER}│{C_RESET} {C_BYELLOW}{_fit_disp(keys_hint, total_inner-2)}{C_RESET} {C_BORDER}│{C_RESET}",
+        f"{C_BORDER}│{C_RESET} {C_BOLD}{C_BCYAN}{_fit_disp(title, inner_txt_w)}{C_RESET} {C_BORDER}│{C_RESET}",
+        f"{C_BORDER}│{C_RESET} {C_BOLD}{C_BGREEN}{_fit_disp(status_pills, inner_txt_w)}{C_RESET} {C_BORDER}│{C_RESET}",
+        f"{C_BORDER}│{C_RESET} {C_BYELLOW}{fitted_keys}{C_RESET} {C_BORDER}│{C_RESET}",
         _box_line("├", "┬", "┤"),
         (
-            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'#':<{w1}}{C_RESET} "
-            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'TIME':<{w2}}{C_RESET} "
-            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'WHO':<{w3}}{C_RESET} "
-            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'ACTION':<{w4}}{C_RESET} "
-            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{'MESSAGE':<{w5}}{C_RESET} {C_BORDER}│{C_RESET}"
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{_fit_disp('#', w1)}{C_RESET} "
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{_fit_disp('TIME', w2)}{C_RESET} "
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{_fit_disp('WHO', w3)}{C_RESET} "
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{_fit_disp('ACTION', w4)}{C_RESET} "
+            f"{C_BORDER}│{C_RESET} {C_BOLD}{C_WHITE}{_fit_disp('MESSAGE', w5)}{C_RESET} {C_BORDER}│{C_RESET}"
         ),
         _box_line("├", "┼", "┤"),
     ]
 
-def _print_dashboard_header(is_repeat=False):
-    if _IS_TTY:
-        sys.stdout.write("\033[r\033[2J\033[1;1H")
-    for ln in _build_header_lines():
-        print(ln, flush=True)
-    if _IS_TTY:
-        rows = get_term_rows()
-        if rows > _HEADER_ROWS + 3:
-            sys.stdout.write(f"\033[{_HEADER_ROWS + 1};{rows}r\033[{_HEADER_ROWS + 1};1H")
+def _format_event_lines(num, t_str, who_key, act_key, clean_text, ticked=False):
+    w1, w2, w3, w4, w5 = _dash_widths()
+    wc = WHO_COLORS.get(who_key, C_CYAN)
+    ac = ACTION_COLORS.get(act_key, C_WHITE)
+    mc = _story_msg_color(who_key, act_key, clean_text)
+    digits_w = max(1, w1 - 3)
+    if len(str(num)) > digits_w:
+        raw_num = f"✓{str(num)[-(w1 - 1):]:>{w1 - 1}}" if ticked else f"·{str(num)[-(w1 - 1):]:>{w1 - 1}}"
+    else:
+        raw_num = f"[✓]{num:>{digits_w}}" if ticked else f"[ ]{num:>{digits_w}}"
+    fitted_num = _fit_disp(raw_num, w1)
+    num_cell = f"{C_BOLD}{C_BGREEN}{fitted_num}{C_RESET}" if ticked else f"{C_GRAY}{fitted_num}{C_RESET}"
+    wrapped = _wrap_disp(clean_text, w5)
+    out_lines = []
+    for idx_w, part in enumerate(wrapped):
+        pad_msg = _fit_disp(part, w5)
+        if idx_w == 0:
+            out_lines.append(
+                f"{C_BORDER}│{C_RESET} {num_cell} "
+                f"{C_BORDER}│{C_RESET} {C_GRAY}{_fit_disp(t_str, w2)}{C_RESET} "
+                f"{C_BORDER}│{C_RESET} {wc}{_fit_disp(who_key, w3)}{C_RESET} "
+                f"{C_BORDER}│{C_RESET} {ac}{_fit_disp(act_key, w4)}{C_RESET} "
+                f"{C_BORDER}│{C_RESET} {mc}{pad_msg}{C_RESET} {C_BORDER}│{C_RESET}"
+            )
+        else:
+            out_lines.append(
+                f"{C_BORDER}│{C_RESET} {' ' * w1} "
+                f"{C_BORDER}│{C_RESET} {' ' * w2} "
+                f"{C_BORDER}│{C_RESET} {' ' * w3} "
+                f"{C_BORDER}│{C_RESET} {' ' * w4} "
+                f"{C_BORDER}│{C_RESET} {mc}{pad_msg}{C_RESET} {C_BORDER}│{C_RESET}"
+            )
+    out_lines.append(_box_line("├", "┼", "┤"))
+    return out_lines
+
+def _write_body_line(line_str):
+    global _body_cursor_row
+    if not _IS_TTY:
+        print(line_str, flush=True)
+        return
+    rows = get_term_rows()
+    if rows < _HEADER_ROWS + 3:
+        print(line_str, flush=True)
+        return
+    last_body_row = rows - 1
+    if _body_cursor_row <= last_body_row:
+        sys.stdout.write(f"\033[{_body_cursor_row};1H\033[2K{line_str}")
+        _body_cursor_row += 1
+    else:
+        sys.stdout.write(f"\033[{last_body_row};1H\n\033[{last_body_row};1H\033[2K{line_str}")
+    sys.stdout.flush()
+
+def _refresh_header_pills_if_changed(prev_prj):
+    if not _IS_TTY or get_term_rows() < _HEADER_ROWS + 3:
+        return
+    cur_prj = _detect_active_prj()
+    if cur_prj != prev_prj:
+        hdr_lines = _build_header_lines()
+        if len(hdr_lines) >= 3:
+            sys.stdout.write(f"\033[s\033[3;1H\033[2K{hdr_lines[2]}\033[u")
             sys.stdout.flush()
 
+def _redraw_full_screen():
+    global _body_cursor_row
+    if not _IS_TTY:
+        for ln in _build_header_lines():
+            print(ln, flush=True)
+        return
+    rows = get_term_rows()
+    header_lines = _build_header_lines()
+    if rows < _HEADER_ROWS + 3:
+        sys.stdout.write("\033[r\033[2J\033[1;1H")
+        for ln in header_lines:
+            print(ln, flush=True)
+        return
+    body_cap = rows - _HEADER_ROWS - 1
+    rendered_tail = []
+    for ev in reversed(_event_history[-max(8, body_cap):]):
+        ev_lines = _format_event_lines(
+            ev["num"], ev["ts"], ev["who"], ev["action"], ev["message"],
+            ticked=(ev["num"] in _ticked_nums),
+        )
+        rendered_tail = ev_lines + rendered_tail
+        if len(rendered_tail) >= body_cap:
+            break
+    if len(rendered_tail) > body_cap:
+        rendered_tail = rendered_tail[-body_cap:]
+
+    sys.stdout.write("\033[r\033[2J\033[1;1H")
+    for idx_h, ln in enumerate(header_lines, start=1):
+        sys.stdout.write(f"\033[{idx_h};1H\033[2K{ln}")
+    cur_r = _HEADER_ROWS + 1
+    for bln in rendered_tail:
+        sys.stdout.write(f"\033[{cur_r};1H\033[2K{bln}")
+        cur_r += 1
+    _body_cursor_row = cur_r
+    while cur_r <= rows - 1:
+        sys.stdout.write(f"\033[{cur_r};1H\033[2K{_empty_pipe_row()}")
+        cur_r += 1
+    sys.stdout.write(f"\033[{rows};1H\033[2K{_box_line('└', '┴', '┘')}")
+    target_r = min(_body_cursor_row, rows - 1)
+    sys.stdout.write(f"\033[{_HEADER_ROWS + 1};{rows - 1}r\033[{target_r};1H")
+    sys.stdout.flush()
+
+_RESIZE_PENDING = False
+
+def _print_dashboard_header(is_repeat=False):
+    global _RESIZE_PENDING
+    _redraw_full_screen()
+    _RESIZE_PENDING = False
+
 def _on_resize(*_):
-    if _IS_TTY:
-        rows = get_term_rows()
-        if rows > _HEADER_ROWS + 3:
-            sys.stdout.write(f"\033[s\033[{_HEADER_ROWS + 1};{rows}r\033[u")
-            sys.stdout.flush()
+    global _RESIZE_PENDING
+    _RESIZE_PENDING = True
 
 try:
     signal.signal(signal.SIGWINCH, _on_resize)
+    _RESIZE_PENDING = False
 except Exception:
     pass
 
@@ -672,6 +855,14 @@ ACTION_COLORS = {
     "ERROR": f"{C_BOLD}{C_BRED}",
 }
 
+_BENIGN_NON_ERROR_RE = re.compile(
+    r"(?:LogLevel=ERROR|2>/dev/null|--no-error|--ignore-errors|\bfail[\s_-]*(?:loud(?:ly)?|fast|safe|over|open|closed)\b|\bfalse[\s_-]*idle\b|\b0\s+(?:error|errors|fail|failed|failure|failures|alert|alerts|critical|vulnerabilities|pageerror(?:\(s\))?)\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_PASS_RE = re.compile(
+    r"(?:->\s*Pass(?:ed)?\b|\bstatus\s*[:=]\s*['\"]?Pass(?:ed)?\b)",
+    re.IGNORECASE,
+)
 _REAL_ERROR_RE = re.compile(
     r"(?:\b(?:fail(?:ed|ure)?|traceback|exception|alert|critical|permission denied|oomkilled)\b|\bhttp\s+(?:429|50[0-9])\b|\berror\s*:|❌)",
     re.IGNORECASE,
@@ -683,9 +874,11 @@ _REAL_OK_RE = re.compile(
 _PURE_SEP_RE = re.compile(r"^[\s\-=_.~*─━═│|+]{4,}$")
 
 def _story_msg_color(who_key, act_key, text):
-    # Strip benign CLI flags like -o LogLevel=ERROR before classifying severity
-    sanitized = re.sub(r"LogLevel=ERROR|2>/dev/null|--no-error", "", text or "", flags=re.IGNORECASE)
+    # Strip benign CLI flags & governance terms (e.g. Fail-Loud, 0 errors, LogLevel=ERROR) before classifying severity
+    sanitized = _BENIGN_NON_ERROR_RE.sub("", text or "")
     lo = sanitized.lower()
+    if act_key != "ERROR" and _EXPLICIT_PASS_RE.search(sanitized):
+        return C_BGREEN
     if act_key == "ERROR" or _REAL_ERROR_RE.search(sanitized):
         return f"{C_BOLD}{C_BRED}"
     if act_key == "DONE" or _REAL_OK_RE.search(sanitized):
@@ -720,36 +913,8 @@ def _record_audit(who, action, msg, meta=None):
         pass
 
 def _print_row(num, t_str, who_key, act_key, clean_text, ticked=False):
-    w1, w2, w3, w4, w5 = _dash_widths()
-    wc = WHO_COLORS.get(who_key, C_CYAN)
-    ac = ACTION_COLORS.get(act_key, C_WHITE)
-    mc = _story_msg_color(who_key, act_key, clean_text)
-    if ticked:
-        num_cell = f"{C_BOLD}{C_BGREEN}[✓]{num:>5}{C_RESET}"
-    else:
-        num_cell = f"{C_GRAY}[ ]{num:>5}{C_RESET}"
-    wrapped = _wrap_disp(clean_text, w5)
-    for idx_w, part in enumerate(wrapped):
-        pad_msg = _fit_disp(part, w5)
-        if idx_w == 0:
-            print(
-                f"{C_BORDER}│{C_RESET} {num_cell} "
-                f"{C_BORDER}│{C_RESET} {C_GRAY}{t_str:<{w2}}{C_RESET} "
-                f"{C_BORDER}│{C_RESET} {wc}{who_key:<{w3}}{C_RESET} "
-                f"{C_BORDER}│{C_RESET} {ac}{act_key:<{w4}}{C_RESET} "
-                f"{C_BORDER}│{C_RESET} {mc}{pad_msg}{C_RESET} {C_BORDER}│{C_RESET}",
-                flush=True,
-            )
-        else:
-            print(
-                f"{C_BORDER}│{C_RESET} {' '*w1} "
-                f"{C_BORDER}│{C_RESET} {' '*w2} "
-                f"{C_BORDER}│{C_RESET} {' '*w3} "
-                f"{C_BORDER}│{C_RESET} {' '*w4} "
-                f"{C_BORDER}│{C_RESET} {mc}{pad_msg}{C_RESET} {C_BORDER}│{C_RESET}",
-                flush=True,
-            )
-    print(_box_line("├", "┼", "┤"), flush=True)
+    for row_ln in _format_event_lines(num, t_str, who_key, act_key, clean_text, ticked=ticked):
+        _write_body_line(row_ln)
 
 def emit_event(who, action, msg_text, meta=None, color_msg=""):
     stripped = ANSI_RE.sub("", msg_text or "")
@@ -758,7 +923,15 @@ def emit_event(who, action, msg_text, meta=None, color_msg=""):
     if not clean_text or not re.search(r"[A-Za-z0-9]", clean_text) or _PURE_SEP_RE.match(clean_text):
         return
     # Self-echo guard: never re-ingest watch-agent's own rendered table output
-    if "│" in clean_text and ("BG JOB" in clean_text or "FRONTIER" in clean_text or "[ ]" in clean_text or "CLUSTER AI OBSERVABILITY" in clean_text):
+    if "│" in clean_text and (
+        "BG JOB" in clean_text
+        or "FRONTIER" in clean_text
+        or "[ ]" in clean_text
+        or "CLUSTER AI OBSERVABILITY" in clean_text
+        or "QUARKS AI LAB" in clean_text
+        or "UNIFIED AGENT MONITOR" in clean_text
+        or "portal.lan:8000/?tab=agent-watch" in clean_text
+    ):
         return
     who_key = (who or "FRONTIER").upper()[:8]
     act_key = (action or "LOG").upper()[:6]
@@ -777,6 +950,7 @@ def emit_event(who, action, msg_text, meta=None, color_msg=""):
         clean_text = clean_text[:357] + "..."
     t_str = ts()
     num = len(_event_history) + 1
+    prev_prj = _CURRENT_PRJ
     _event_history.append({
         "num": num, "ts": t_str, "who": who_key, "action": act_key,
         "message": clean_text, "meta": meta or {},
@@ -784,6 +958,7 @@ def emit_event(who, action, msg_text, meta=None, color_msg=""):
     if len(_event_history) > 2000:
         _event_history.pop(0)
     _print_row(num, t_str, who_key, act_key, clean_text, ticked=False)
+    _refresh_header_pills_if_changed(prev_prj)
 
 def _explain_single_item(ev):
     msg = ev["message"]
@@ -820,7 +995,8 @@ def _explain_single_item(ev):
         return "Upstream cloud API rate/quota limit (HTTP 429). Wait for quota reset or route work to $0 LOCAL models."
     if "503" in lo or "rfc_communication_failure" in lo or "offline_fallback" in lo:
         return "SAP S/4HANA RFC on tower (192.168.1.151) was unreachable. Verify SAPHDB_02 and SAPS4H_00/01 are started."
-    if "error" in lo or "fail" in lo or act == "ERROR":
+    lo_san = _BENIGN_NON_ERROR_RE.sub("", msg or "").lower()
+    if act == "ERROR" or (not _EXPLICIT_PASS_RE.search(msg or "") and _REAL_ERROR_RE.search(lo_san)):
         return f"Failure/error recorded during {who} {act}. Inspect the associated command/log and remediate root cause."
     if who in ("FRONTIER", "SUB-FRNT"):
         toks = meta.get("input_tokens") or meta.get("output_tokens")
@@ -1107,7 +1283,7 @@ for cid in initial_convs:
             pass
 
 if subagents_only and initial_printed[0] == 0:
-    print(f"  [{ts()}] {C_BOLD}{C_MAG}[WATCH-SUBAGENTS]{C_RESET} 📡 Live listener ready — waiting for {C_MAG}invoke_subagent{C_RESET} / {C_MAG}[SUBAGENT]{C_RESET} activity (Ctrl+C to stop)...", flush=True)
+    emit_event("SUBAGENT", "READY", "Live listener ready — waiting for invoke_subagent / [SUBAGENT] activity (Ctrl+C to stop)...")
 
 startup_mtime = time.time()
 _cached_transcripts = []
@@ -1138,24 +1314,38 @@ try:
 except Exception:
     _poll_oc = None
 
-_tty_fd = sys.stdin.fileno() if (sys.stdin.isatty() and termios and tty) else None
+_tty_fd = None
+_tty_fd_owned = False
 _orig_tty_attrs = None
-if _tty_fd is not None:
-    try:
-        _orig_tty_attrs = termios.tcgetattr(_tty_fd)
-        tty.setcbreak(_tty_fd)
-    except Exception:
-        _tty_fd = None
-        _orig_tty_attrs = None
+if _IS_TTY and termios and tty:
+    for _cand in (1, "/dev/tty"):
+        try:
+            _fd = os.open(_cand, os.O_RDONLY | os.O_NONBLOCK) if isinstance(_cand, str) else _cand
+            _orig_tty_attrs = termios.tcgetattr(_fd)
+            tty.setcbreak(_fd)
+            _tty_fd = _fd
+            _tty_fd_owned = isinstance(_cand, str)
+            break
+        except Exception:
+            _tty_fd = None
+            _orig_tty_attrs = None
 
 def _restore_tty():
+    global _tty_fd
     if _tty_fd is not None and _orig_tty_attrs is not None:
         try:
             termios.tcsetattr(_tty_fd, termios.TCSADRAIN, _orig_tty_attrs)
         except Exception:
             pass
+    if _tty_fd is not None and _tty_fd_owned:
+        try:
+            os.close(_tty_fd)
+        except Exception:
+            pass
+    _tty_fd = None
 
 def _poll_keyboard():
+    global _RESIZE_PENDING
     if _tty_fd is None:
         return False
     try:
@@ -1165,13 +1355,22 @@ def _poll_keyboard():
         raw_bytes = os.read(_tty_fd, 16).decode("utf-8", errors="ignore")
     except Exception:
         return False
-    return bool(raw_bytes and raw_bytes[0].lower() == "q")
+    if not raw_bytes:
+        return False
+    ch0 = raw_bytes[0].lower()
+    if ch0 == "r":
+        _RESIZE_PENDING = True
+        return False
+    return ch0 == "q"
 
 try:
     while True:
         try:
             if _poll_keyboard():
                 break
+            if _RESIZE_PENDING:
+                _RESIZE_PENDING = False
+                _redraw_full_screen()
             now_ts = time.monotonic()
             if not bg_only:
                 if not _cached_transcripts or (now_ts - _last_glob_ts) >= 3.0:
